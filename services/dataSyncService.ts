@@ -192,18 +192,172 @@ export async function syncGetAssetSignedUrl(assetUrlOrPath: string): Promise<str
 }
 
 // ============================================================================
-// VOICEOVER HISTORY SYNC (Lovable Cloud / Supabase + Firestore + LocalStorage)
+// VOICEOVER HISTORY SYNC (IndexedDB + Quota-Safe LocalStorage + Cloud)
 // ============================================================================
 
-export async function syncSaveVoiceover(voiceoverItem: { id: string; text: string; audioBase64: string; date: string }, projectId?: string): Promise<void> {
-  try {
-    const saved = localStorage.getItem('vixora_voiceover_history');
-    const existing = saved ? JSON.parse(saved) : [];
-    const updated = [voiceoverItem, ...existing.filter((item: any) => item.id !== voiceoverItem.id)];
-    localStorage.setItem('vixora_voiceover_history', JSON.stringify(updated));
-  } catch (err) {
-    console.error("Local voiceover save error:", err);
+const VOICEOVER_LOCAL_STORAGE_KEY = 'vixora_voiceover_history';
+const VOICEOVER_IDB_NAME = 'vixora_media_store';
+const VOICEOVER_IDB_STORE = 'voiceover_history';
+const VOICEOVER_LOCAL_MAX_BYTES = 1_200_000;
+
+export interface VoiceoverHistoryEntry {
+  id: string;
+  text: string;
+  audioBase64: string;
+  date: string;
+}
+
+function openVoiceoverDb(): Promise<IDBDatabase | null> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !window.indexedDB) {
+      resolve(null);
+      return;
+    }
+    try {
+      const req = window.indexedDB.open(VOICEOVER_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(VOICEOVER_IDB_STORE)) {
+          db.createObjectStore(VOICEOVER_IDB_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGetAllVoiceovers(): Promise<VoiceoverHistoryEntry[]> {
+  const db = await openVoiceoverDb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(VOICEOVER_IDB_STORE, 'readonly');
+      const store = tx.objectStore(VOICEOVER_IDB_STORE);
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const rows = Array.isArray(req.result) ? req.result : [];
+        rows.sort((a: any, b: any) => (b.orderTs || 0) - (a.orderTs || 0));
+        resolve(rows.map(({ id, text, audioBase64, date }: any) => ({ id, text, audioBase64: audioBase64 || '', date })));
+      };
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+async function idbPutVoiceover(item: VoiceoverHistoryEntry): Promise<void> {
+  const db = await openVoiceoverDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(VOICEOVER_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(VOICEOVER_IDB_STORE);
+      store.put({ ...item, orderTs: Date.now() });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbPutManyVoiceovers(items: VoiceoverHistoryEntry[]): Promise<void> {
+  const db = await openVoiceoverDb();
+  if (!db || items.length === 0) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(VOICEOVER_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(VOICEOVER_IDB_STORE);
+      const now = Date.now();
+      items.forEach((item, idx) => {
+        store.put({ ...item, orderTs: now - idx });
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbDeleteVoiceover(id: string): Promise<void> {
+  const db = await openVoiceoverDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(VOICEOVER_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(VOICEOVER_IDB_STORE);
+      store.delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function safePersistVoiceoverLocalCache(items: VoiceoverHistoryEntry[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+
+  // Keep localStorage small to avoid QuotaExceededError; full audio lives in IndexedDB + Cloud.
+  const candidates: VoiceoverHistoryEntry[][] = [];
+  const compactWithAudio = items.slice(0, 3).map((item, idx) => ({
+    ...item,
+    audioBase64: idx < 2 && item.audioBase64 && item.audioBase64.length <= 400_000 ? item.audioBase64 : ''
+  }));
+  const metadataOnly = items.slice(0, 20).map((item) => ({
+    id: item.id,
+    text: item.text,
+    date: item.date,
+    audioBase64: ''
+  }));
+  const minimalMetadata = items.slice(0, 8).map((item) => ({
+    id: item.id,
+    text: item.text.slice(0, 200),
+    date: item.date,
+    audioBase64: ''
+  }));
+
+  candidates.push(compactWithAudio, metadataOnly, minimalMetadata, []);
+
+  for (const candidate of candidates) {
+    try {
+      const serialized = JSON.stringify(candidate);
+      if (serialized.length > VOICEOVER_LOCAL_MAX_BYTES && candidate.length > 0) {
+        continue;
+      }
+      localStorage.setItem(VOICEOVER_LOCAL_STORAGE_KEY, serialized);
+      return;
+    } catch {
+      // Retry smaller payload on QuotaExceededError without failing or spamming errors
+    }
   }
+}
+
+export async function syncSaveVoiceover(voiceoverItem: VoiceoverHistoryEntry, projectId?: string): Promise<void> {
+  let existing: VoiceoverHistoryEntry[] = [];
+  try {
+    const idbItems = await idbGetAllVoiceovers();
+    if (idbItems.length > 0) {
+      existing = idbItems;
+    } else {
+      const saved = localStorage.getItem(VOICEOVER_LOCAL_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) existing = parsed;
+      }
+    }
+  } catch {
+    existing = [];
+  }
+
+  const updated = [voiceoverItem, ...existing.filter((item) => item.id !== voiceoverItem.id)];
+  await idbPutVoiceover(voiceoverItem);
+  safePersistVoiceoverLocalCache(updated);
 
   // Sync to Lovable Cloud / Supabase /assets/create as voiceover audio asset
   try {
@@ -231,28 +385,64 @@ export async function syncSaveVoiceover(voiceoverItem: { id: string; text: strin
   }
 }
 
-export async function syncFetchVoiceovers(): Promise<Array<{ id: string; text: string; audioBase64: string; date: string }>> {
-  let localItems: any[] = [];
+export async function syncDeleteVoiceover(id: string): Promise<void> {
+  await idbDeleteVoiceover(id);
   try {
-    const saved = localStorage.getItem('vixora_voiceover_history');
-    if (saved) localItems = JSON.parse(saved);
-  } catch (err) {
-    console.error("Local voiceover read error:", err);
+    const idbItems = await idbGetAllVoiceovers();
+    safePersistVoiceoverLocalCache(idbItems.filter((item) => item.id !== id));
+  } catch {
+    try {
+      const saved = localStorage.getItem(VOICEOVER_LOCAL_STORAGE_KEY);
+      const parsed = saved ? JSON.parse(saved) : [];
+      if (Array.isArray(parsed)) {
+        safePersistVoiceoverLocalCache(parsed.filter((item: any) => item.id !== id));
+      }
+    } catch {}
   }
+}
+
+export async function syncFetchVoiceovers(): Promise<VoiceoverHistoryEntry[]> {
+  let idbItems: VoiceoverHistoryEntry[] = [];
+  try {
+    idbItems = await idbGetAllVoiceovers();
+  } catch {}
+
+  let localItems: VoiceoverHistoryEntry[] = [];
+  try {
+    const saved = localStorage.getItem(VOICEOVER_LOCAL_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) localItems = parsed;
+    }
+  } catch {}
 
   // Fetch from Firebase Firestore
-  let firebaseItems: any[] = [];
+  let firebaseItems: VoiceoverHistoryEntry[] = [];
   try {
     firebaseItems = await syncFirebaseFetchVoiceovers();
   } catch (err) {
     console.warn("Firebase fetch voiceovers note:", err);
   }
 
-  const map = new Map<string, any>();
-  [...firebaseItems, ...localItems].forEach(item => map.set(item.id, item));
+  const map = new Map<string, VoiceoverHistoryEntry>();
+  [...firebaseItems, ...localItems, ...idbItems].forEach((item) => {
+    if (!item || !item.id) return;
+    const prev = map.get(item.id);
+    if (!prev) {
+      map.set(item.id, item);
+    } else {
+      map.set(item.id, {
+        ...prev,
+        ...item,
+        audioBase64: item.audioBase64 || prev.audioBase64 || ''
+      });
+    }
+  });
+
   const merged = Array.from(map.values());
-  try {
-    localStorage.setItem('vixora_voiceover_history', JSON.stringify(merged));
-  } catch {}
+  if (merged.length > 0) {
+    await idbPutManyVoiceovers(merged);
+    safePersistVoiceoverLocalCache(merged);
+  }
   return merged;
 }

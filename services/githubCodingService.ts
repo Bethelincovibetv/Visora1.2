@@ -12,6 +12,30 @@ let runtimeGitHubToken: string = '';
 const WORKSPACE_ROOT = process.cwd();
 const ENV_LOCAL_PATH = path.join(WORKSPACE_ROOT, '.env.local');
 
+export const DEFAULT_VIXORA_REPO_FULL_NAME = 'Bethelincovibetv/Visora1.2';
+export const DEFAULT_VIXORA_REPO_URL = 'https://github.com/Bethelincovibetv/Visora1.2';
+
+export function normalizeGitHubRepoFullName(input?: string): string {
+  const raw = String(input || '').trim();
+  if (!raw) return '';
+  const urlMatch = raw.match(/github\.com\/([^/\s]+\/[^/\s?#]+?)(?:\.git)?(?:[/?#]|$)/i);
+  if (urlMatch && urlMatch[1]) return urlMatch[1];
+  return raw.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+}
+
+export function getVixoraSelfRepo(): { fullName: string; url: string; owner: string; repo: string } {
+  const configured =
+    normalizeGitHubRepoFullName(process.env.VIXORA_GITHUB_REPO || process.env.VIXORA_REPO) ||
+    DEFAULT_VIXORA_REPO_FULL_NAME;
+  const [owner, repo] = configured.split('/');
+  return {
+    fullName: configured,
+    url: `https://github.com/${configured}`,
+    owner: owner || 'Bethelincovibetv',
+    repo: repo || 'Visora1.2',
+  };
+}
+
 const BLOCKED_PATH_SEGMENTS = [
   '.git',
   'node_modules',
@@ -186,23 +210,32 @@ export async function getGitHubAuthStatus(tokenOverride?: string) {
 }
 
 export async function listGitHubRepos(perPage = 40) {
+  const selfRepo = getVixoraSelfRepo().fullName.toLowerCase();
   const repos = await githubFetch<any[]>(`/user/repos?sort=updated&affiliation=owner,collaborator&per_page=${perPage}`);
-  return repos.map((r) => ({
-    id: r.id,
-    name: r.name,
-    full_name: r.full_name,
-    owner: r.owner?.login,
-    private: !!r.private,
-    description: r.description || '',
-    html_url: r.html_url,
-    default_branch: r.default_branch || 'main',
-    language: r.language || 'Unknown',
-    updated_at: r.updated_at,
-    has_pages: !!r.has_pages,
-    is_vixora_repo:
-      String(r.name || '').toLowerCase().includes('vixora') ||
-      String(r.description || '').toLowerCase().includes('vixora'),
-  }));
+  return repos.map((r) => {
+    const fullLower = String(r.full_name || '').toLowerCase();
+    const nameLower = String(r.name || '').toLowerCase();
+    const descLower = String(r.description || '').toLowerCase();
+    return {
+      id: r.id,
+      name: r.name,
+      full_name: r.full_name,
+      owner: r.owner?.login,
+      private: !!r.private,
+      description: r.description || '',
+      html_url: r.html_url,
+      default_branch: r.default_branch || 'main',
+      language: r.language || 'Unknown',
+      updated_at: r.updated_at,
+      has_pages: !!r.has_pages,
+      is_vixora_repo:
+        fullLower === selfRepo ||
+        nameLower.includes('vixora') ||
+        nameLower.includes('visora') ||
+        descLower.includes('vixora') ||
+        descLower.includes('visora'),
+    };
+  });
 }
 
 export async function createGitHubRepo(params: {
@@ -556,18 +589,21 @@ export async function buildWebsiteOrAppOnGitHub(params: {
     repoUrl = info.html_url;
   }
 
-  const architectPrompt = `You are an elite Principal Product Designer and Full-Stack Software Engineer.
+  const architectPrompt = `You are an elite Full-Stack Software Architect, Game Developer, and AI Media Producer.
 Build a complete, visually stunning, responsive, production-ready ${params.appType || 'web application / website'} for the user's request:
 "${params.prompt}"
 
 REQUIREMENTS:
-1. Produce clean, well-structured project files ready to run directly in any browser or GitHub Pages (index.html, styles.css, app.js, README.md, plus any supporting files if needed).
-2. Also produce a "previewHtml" field containing a self-contained single-file HTML document (inline CSS & JS or Tailwind CDN) that renders the complete interactive website/app immediately inside a sandboxed preview iframe with zero broken local imports.
-3. Design must look world-class (Stripe / Linear / Apple quality): clean typography, responsive layout, smooth interactions, realistic sample copy, working interactive UI state (forms, filters, modals, calculators, or tabs as appropriate), and zero placeholder TODOs.
-4. Return ONLY valid JSON in this exact schema:
+1. Deliver 100% functional, bug-free project files ready to run directly in any browser or GitHub Pages (index.html, styles.css, app.js, README.md with Architecture/API/Setup notes, plus any supporting files). Zero // TODO or placeholder snippets.
+2. Visual Assets Integration:
+   - Automatically use dynamic Pexels API image/video fetching (via /api/media/pexels?query=...&type=photo when running on Vixora Studio or clean Pexels photography URLs) for realistic domain imagery.
+   - Use Pollinations.ai URLs (https://image.pollinations.ai/prompt/{encoded_description}?nologo=true) for custom hero illustrations, game sprites/art, and bespoke logos so every visual renders immediately with zero broken links.
+3. Also produce a "previewHtml" field containing a self-contained single-file HTML document (inline CSS & JS or Tailwind CDN) that renders the complete interactive website/app/game immediately inside a sandboxed preview iframe with zero broken local imports.
+4. Design must look world-class (Stripe / Linear / Apple quality): crisp typography, responsive mobile & desktop layout, rich interactive UI state, and zero placeholder copy.
+5. Return ONLY valid JSON in this exact schema:
 {
   "appTitle": "Short Project Title",
-  "summary": "2-sentence overview of architecture and features built",
+  "summary": "Structured overview covering System Architecture & Features, API & Asset Integrations, and Setup notes",
   "commitMessage": "feat: ...",
   "files": [
     { "path": "index.html", "content": "..." },
@@ -798,12 +834,13 @@ export async function pushWorkspaceToGitHub(params: {
     throw new Error(auth.error || 'GitHub is not connected.');
   }
 
-  let targetFullName = params.fullName?.trim() || '';
+  const selfRepo = getVixoraSelfRepo();
+  let targetFullName = normalizeGitHubRepoFullName(params.fullName) || (!params.newRepoName ? selfRepo.fullName : '');
   let targetBranch = 'main';
   let repoUrl = '';
 
   if (!targetFullName) {
-    const repoName = (params.newRepoName || 'vixora-studio').replace(/[^a-zA-Z0-9._-]/g, '-');
+    const repoName = (params.newRepoName || 'Visora1.2').replace(/[^a-zA-Z0-9._-]/g, '-');
     try {
       const existing = await githubFetch(`/repos/${auth.user.login}/${repoName}`);
       targetFullName = existing.full_name;
@@ -1024,10 +1061,14 @@ INSTRUCTIONS:
   }
 
   let repoSync: any = null;
-  if (applied && params.pushToGitHubRepo) {
+  const resolvedPushTarget =
+    params.pushToGitHubRepo === 'self' || params.pushToGitHubRepo === 'default'
+      ? getVixoraSelfRepo().fullName
+      : normalizeGitHubRepoFullName(params.pushToGitHubRepo);
+  if (applied && resolvedPushTarget) {
     try {
       repoSync = await commitFilesToGitHubRepo({
-        fullName: params.pushToGitHubRepo,
+        fullName: resolvedPushTarget,
         message: `fix(self-heal): ${repairPlan.summary.slice(0, 72)}`,
         files: proposedFiles.map((f) => ({ path: f.path, content: f.content })),
       });

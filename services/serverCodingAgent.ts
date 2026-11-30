@@ -8,6 +8,8 @@ import {
   AgentTaskItem,
   DEFAULT_CODING_AGENT_SYSTEM_INSTRUCTION,
   SKEPTICAL_REVIEWER_SYSTEM_INSTRUCTION,
+  VIXORA_OWN_REPO_FULL_NAME,
+  VIXORA_OWN_REPO_URL,
   normalizeTaskListWithFinalCheck
 } from './codingAgentConfig';
 import { listWorkspaceFiles, resolveSafeWorkspacePath } from './githubCodingService';
@@ -231,6 +233,31 @@ function formatToolStatusLine(tool: string, args: Record<string, any>): string {
   }
 }
 
+async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    throw new Error('Aborted by user');
+  }
+  if (!signal) {
+    return promise;
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new Error('Aborted by user'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      val => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function callGeminiWithResilience(options: {
   requestedModel: string;
   temperature: number;
@@ -252,6 +279,9 @@ async function callGeminiWithResilience(options: {
     const config: Record<string, any> = {
       systemInstruction: options.systemInstruction
     };
+    if (options.signal) {
+      config.abortSignal = options.signal;
+    }
     if (options.tools && options.tools.length > 0) {
       config.tools = options.tools;
     }
@@ -264,12 +294,18 @@ async function callGeminiWithResilience(options: {
         throw new Error('Aborted by user');
       }
       try {
-        return await ai.models.generateContent({
-          model: modelName,
-          contents: options.contents,
-          config
-        });
+        return await raceWithAbort(
+          ai.models.generateContent({
+            model: modelName,
+            contents: options.contents,
+            config
+          }),
+          options.signal
+        );
       } catch (err: any) {
+        if (options.signal?.aborted) {
+          throw new Error('Aborted by user');
+        }
         lastError = err;
         const msg = String(err?.message || err || '');
         const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand');
@@ -277,7 +313,7 @@ async function callGeminiWithResilience(options: {
         const isNotFound = msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('not found');
 
         if (isTransient && attempt === 0) {
-          await new Promise(r => setTimeout(r, 600));
+          await raceWithAbort(new Promise(r => setTimeout(r, 600)), options.signal);
           continue;
         }
         if (isQuota || isNotFound || isTransient) {
@@ -439,6 +475,9 @@ export async function runAutonomousCodingAgentLoop(params: RunCodingAgentParams)
         const matches: Array<{ path: string; line: number; text: string }> = [];
 
         for (const rel of files) {
+          if (signal?.aborted) {
+            throw new Error('Cancelled by user');
+          }
           if (matches.length >= 60) break;
           try {
             const abs = resolveSafeWorkspacePath(rel);
@@ -496,6 +535,9 @@ export async function runAutonomousCodingAgentLoop(params: RunCodingAgentParams)
           fs.mkdirSync(dir, { recursive: true });
         }
 
+        if (signal?.aborted) {
+          throw new Error('Cancelled by user');
+        }
         fs.writeFileSync(abs, content, 'utf8');
         readFilesSet.add(relPath);
         modifiedFilesMap.set(relPath, { path: relPath, content, reason });
@@ -508,12 +550,6 @@ export async function runAutonomousCodingAgentLoop(params: RunCodingAgentParams)
           state: 'completed',
           ok: true,
           detail: `${exists ? 'Updated' : 'Created'} ${relPath}`
-        });
-
-        emit({
-          type: 'preview_ready',
-          modifiedFiles: Array.from(modifiedFilesMap.values()).map(f => ({ path: f.path, reason: f.reason })),
-          reason: `${exists ? 'Updated' : 'Created'} ${relPath}`
         });
 
         return {
@@ -530,12 +566,42 @@ export async function runAutonomousCodingAgentLoop(params: RunCodingAgentParams)
 
         const validCmd = check.command;
         try {
-          const { stdout, stderr } = await execAsync(validCmd, {
-            cwd: WORKSPACE_ROOT,
-            timeout: 45000,
-            maxBuffer: 512 * 1024,
-            signal
+          const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new Error('Cancelled by user'));
+              return;
+            }
+            const child = exec(
+              validCmd,
+              {
+                cwd: WORKSPACE_ROOT,
+                timeout: 45000,
+                maxBuffer: 512 * 1024
+              },
+              (error, stdout, stderr) => {
+                signal?.removeEventListener('abort', onAbort);
+                if (signal?.aborted) {
+                  reject(new Error('Cancelled by user'));
+                  return;
+                }
+                if (error) {
+                  (error as any).stdout = stdout;
+                  (error as any).stderr = stderr;
+                  reject(error);
+                  return;
+                }
+                resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+              }
+            );
+            const onAbort = () => {
+              try {
+                child.kill('SIGKILL');
+              } catch {}
+              reject(new Error('Cancelled by user'));
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
           });
+
           const output = `${stdout || ''}\n${stderr || ''}`.trim().slice(0, 6000) || 'Command exited with status 0.';
           checksRun.push({ command: validCmd, ok: true, output });
 
@@ -607,7 +673,8 @@ export async function runAutonomousCodingAgentLoop(params: RunCodingAgentParams)
         signal
       });
 
-      const candidateParts = response.candidates?.[0]?.content?.parts || [];
+      const candidateContent = response.candidates?.[0]?.content;
+      const candidateParts = candidateContent?.parts || [];
       const functionCalls = candidateParts
         .filter((p: any) => p.functionCall)
         .map((p: any) => p.functionCall);
@@ -620,23 +687,44 @@ export async function runAutonomousCodingAgentLoop(params: RunCodingAgentParams)
         break;
       }
 
-      // Append model turn containing function calls
-      contents.push({
-        role: 'model',
-        parts: candidateParts
-      });
+      // Append exact model turn (preserving thought/thoughtSignature parts)
+      contents.push(
+        candidateContent || {
+          role: 'model',
+          parts: candidateParts
+        }
+      );
 
       // Execute each tool call and feed results back to model
       const responseParts: any[] = [];
+      let wroteFilesInTurn = false;
+      const writtenPathsInTurn: string[] = [];
       for (const fc of functionCalls) {
         if (signal?.aborted) break;
         const execOutcome = await executeTool(String(fc.name), (fc.args as Record<string, any>) || {});
+        if (fc.name === 'write_file' && execOutcome.ok && fc.args?.path) {
+          wroteFilesInTurn = true;
+          writtenPathsInTurn.push(String(fc.args.path));
+        }
         responseParts.push({
           functionResponse: {
+            ...(fc.id ? { id: fc.id } : {}),
             name: fc.name,
             response: execOutcome.ok ? { ok: true, result: execOutcome.result } : { ok: false, error: execOutcome.error }
           }
         });
+      }
+
+      if (wroteFilesInTurn && !signal?.aborted) {
+        emit({
+          type: 'preview_ready',
+          modifiedFiles: Array.from(modifiedFilesMap.values()).map(f => ({ path: f.path, reason: f.reason })),
+          reason: `Updated ${writtenPathsInTurn.join(', ')}`
+        });
+      }
+
+      if (signal?.aborted) {
+        return finalText;
       }
 
       contents.push({
@@ -666,12 +754,14 @@ export async function runAutonomousCodingAgentLoop(params: RunCodingAgentParams)
         {
           text: `${prompt}
 
-Remember:
+Context & Standards:
+- App own GitHub repository: ${VIXORA_OWN_REPO_FULL_NAME} (${VIXORA_OWN_REPO_URL}).
+- Visual Assets: When building websites, web apps, or games, integrate /api/media/pexels?query=...&type=photo|video for dynamic stock imagery and https://image.pollinations.ai/prompt/{encoded_description}?nologo=true for custom illustrations, hero graphics, or logos so zero images break.
 - First call list_files / search_project / read_file to inspect the existing project and detect the stack.
 - Call update_tasks with a concise 3-8 item plan (whose final item is always "Check the work").
-- Read before writing. Make the smallest clean change that solves the task.
-- Never commit, push, or deploy.
-- After editing, run verification (e.g. npx tsc --noEmit or npm run lint / npm run build).`
+- Read before writing. Write complete, runnable code with error, loading, and empty states (no // TODO or placeholders).
+- Never commit, push, or deploy automatically.
+- After editing, run verification (e.g. npx tsc --noEmit or npm run lint / npm run build), then present your summary covering: (1) System Architecture & Features, (2) API & Asset Integrations, and (3) Setup, Verification & Next Improvement.`
         }
       ]
     });

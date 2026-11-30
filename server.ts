@@ -1,13 +1,16 @@
 import express from 'express';
 import cors from 'cors';
+import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Modality } from '@google/genai';
+import { GoogleGenAI, Modality, LiveServerMessage, FunctionDeclaration, Type } from '@google/genai';
+import { WebSocketServer, WebSocket } from 'ws';
 import { 
   enqueueVideoJob, 
   getJob, 
   getAllJobs, 
+  compileAndExportChatVideo,
   registerServerAsset,
   listServerAssets,
   getServerAsset,
@@ -23,6 +26,7 @@ import {
 import { PRESET_SFX_CATALOG } from './sfxLibrary';
 import { SERVER_MUSIC_TRACKS, SERVER_VOICE_OPTIONS } from './services/serverCatalog';
 import {
+  getVixoraSelfRepo,
   getGitHubAuthStatus,
   setGitHubToken,
   clearGitHubToken,
@@ -50,6 +54,14 @@ import {
   deployVixoraWorkspaceToVercel
 } from './services/vercelDeployService';
 import { runAutonomousCodingAgentLoop } from './services/serverCodingAgent';
+import {
+  listMiniApps,
+  getMiniAppById,
+  saveMiniApp,
+  updateMiniApp,
+  deleteMiniApp,
+  generateInAppMiniApp
+} from './services/miniAppService';
 
 async function startServer() {
   const app = express();
@@ -434,14 +446,17 @@ async function startServer() {
     const filename = Array.isArray(rawFilename) ? rawFilename[0] : (rawFilename || '');
     const sanitizedFilename = path.basename(filename);
     const assetPath = path.join('/tmp', 'vixora_assets', sanitizedFilename);
+    const forceAttachment = req.query.download === '1' || req.query.download === 'true';
 
     if (fs.existsSync(assetPath)) {
       res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Content-Disposition', `inline; filename="${sanitizedFilename}"`);
+      res.setHeader(
+        'Content-Disposition',
+        `${forceAttachment ? 'attachment' : 'inline'}; filename="${sanitizedFilename}"`
+      );
       return res.sendFile(assetPath);
     }
 
-    // Fallback: check project root or redirect to curated fallback
     return res.status(404).json({
       ok: false,
       error: `Asset file "${sanitizedFilename}" not found on server.`,
@@ -451,6 +466,59 @@ async function startServer() {
   app.get('/api/public/v1/assets/download/:filename', handleAssetDownload);
   app.get('/api/assets/download/:filename', handleAssetDownload);
   app.get('/assets/download/:filename', handleAssetDownload);
+
+  app.post('/api/videos/compile-export', async (req, res) => {
+    try {
+      const { topic, script, aspect_ratio, duration, resolution, scenes, voiceoverDataUrl, voice } = req.body || {};
+      if (!topic && !script) {
+        return res.status(400).json({ ok: false, error: 'Either "topic" or "script" is required.' });
+      }
+      const result = await compileAndExportChatVideo({
+        topic: String(topic || 'Vixora Video'),
+        script: String(script || topic || ''),
+        aspect_ratio: aspect_ratio === 'horizontal' ? 'horizontal' : aspect_ratio === 'square' ? 'square' : 'vertical',
+        duration: duration || '30s',
+        resolution: resolution === '1080p' ? '1080p' : '720p',
+        scenes: Array.isArray(scenes) ? scenes : [],
+        voiceoverDataUrl: typeof voiceoverDataUrl === 'string' ? voiceoverDataUrl : undefined,
+        voice: typeof voice === 'string' ? voice : undefined,
+      });
+      res.json({ ok: true, result });
+    } catch (err: any) {
+      console.error('[API /videos/compile-export Error]:', err);
+      res.status(500).json({ ok: false, error: err?.message || 'Video compile & export failed.' });
+    }
+  });
+
+  app.get('/api/media/pexels', async (req, res) => {
+    try {
+      const query = String(req.query.query || '').trim();
+      if (!query) {
+        return res.status(400).json({ ok: false, error: 'Query parameter "query" is required.' });
+      }
+      const mediaType = String(req.query.type || 'photo').toLowerCase() === 'video' ? 'video' : 'photo';
+      const perPage = Math.min(20, Math.max(1, Number(req.query.per_page) || 8));
+      const orientation = req.query.orientation ? `&orientation=${encodeURIComponent(String(req.query.orientation))}` : '';
+      const pexelsKey =
+        process.env.PEXELS_API_KEY || 'wFE0bEysdabca67O2GKWXtE92HWh5XHBtcBmw14VaGcBfkB39q69mxb5';
+
+      const endpoint =
+        mediaType === 'video'
+          ? `https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&per_page=${perPage}${orientation}`
+          : `https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&per_page=${perPage}${orientation}`;
+
+      const pexelsRes = await fetch(endpoint, {
+        headers: { Authorization: pexelsKey }
+      });
+      const data = await pexelsRes.json();
+      if (!pexelsRes.ok) {
+        return res.status(pexelsRes.status).json({ ok: false, error: data?.error || 'Pexels API request failed.' });
+      }
+      res.json({ ok: true, type: mediaType, query, ...data });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to query Pexels media API.' });
+    }
+  });
 
   // ==========================================================================
   // 2. AI SCRIPT & SCENE BEATS GENERATION ENDPOINT
@@ -579,7 +647,7 @@ Return JSON in this EXACT schema:
 
   const handleAudioTTS = async (req: express.Request, res: express.Response) => {
     try {
-      const { text, voice = 'Kore', speed = 1.0, format = 'mp3', apiKey } = req.body || {};
+      const { text, voice = 'Kore', speed = 1.0, format = 'mp3', apiKey, speechStyle } = req.body || {};
 
       if (!text) {
         return res.status(400).json({
@@ -609,45 +677,96 @@ Return JSON in this EXACT schema:
       
       let audioBuffer: Buffer | null = null;
       let rawBase64 = '';
+      let pcmByteLength = 0;
+      let ttsErrorDetail = !effectiveKey ? 'GEMINI_API_KEY is not configured on the server.' : '';
 
       if (effectiveKey) {
-        try {
-          const ai = new GoogleGenAI({
-            apiKey: effectiveKey,
-            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-          });
+        const aiDefault = new GoogleGenAI({
+          apiKey: effectiveKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+        });
+        const aiBeta = new GoogleGenAI({
+          apiKey: effectiveKey,
+          apiVersion: 'v1beta',
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+        });
 
-          const speechRes = await generateContentResilient({
-            client: ai,
-            model: 'gemini-3.8-flash-lite-tts',
-            contents: text,
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName: googleVoiceName
-                  }
-                }
+        const ttsConfig = {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: googleVoiceName
               }
             }
-          });
-
-          const inlineData = speechRes.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-          if (inlineData?.data) {
-            rawBase64 = inlineData.data;
-            audioBuffer = pcmToWavBuffer(rawBase64, 24000, 1);
           }
-        } catch (genaiErr: any) {
-          console.warn('[Google AI Voice synthesis notice]:', genaiErr?.message || genaiErr);
+        };
+
+        const modelAttempts: Array<{ client: GoogleGenAI; model: string; parts: any[] }> = [];
+        if (typeof speechStyle === 'string' && speechStyle.trim()) {
+          modelAttempts.push({
+            client: aiDefault,
+            model: 'gemini-3.8-flash-lite-tts',
+            parts: [{ text: String(text), speechMetadata: { style: speechStyle.trim() } }]
+          });
+        }
+        modelAttempts.push({
+          client: aiDefault,
+          model: 'gemini-3.8-flash-lite-tts',
+          parts: [{ text: String(text) }]
+        });
+        modelAttempts.push({
+          client: aiBeta,
+          model: 'gemini-3.8-flash-lite-tts',
+          parts: [{ text: String(text) }]
+        });
+        modelAttempts.push({
+          client: aiDefault,
+          model: 'gemini-3.8-flash-tts',
+          parts: [{ text: String(text) }]
+        });
+
+        const errors: string[] = [];
+        for (const attempt of modelAttempts) {
+          try {
+            const speechRes = await attempt.client.models.generateContent({
+              model: attempt.model,
+              contents: [{ role: 'user', parts: attempt.parts }],
+              config: ttsConfig
+            });
+
+            const inlineData = speechRes.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+            if (inlineData?.data) {
+              rawBase64 = inlineData.data;
+              const rawBytes = Buffer.from(rawBase64, 'base64');
+              // Gemini 3.8 unary TTS returns a complete RIFF/WAV buffer or raw 24kHz PCM depending on endpoint/sdk
+              if (rawBytes.length >= 44 && rawBytes.subarray(0, 4).toString('ascii') === 'RIFF') {
+                audioBuffer = rawBytes;
+                pcmByteLength = Math.max(0, rawBytes.length - 44);
+              } else {
+                pcmByteLength = rawBytes.length;
+                audioBuffer = pcmToWavBuffer(rawBase64, 24000, 1);
+              }
+              ttsErrorDetail = '';
+              break;
+            }
+          } catch (genaiErr: any) {
+            const msg = String(genaiErr?.message || genaiErr || 'Gemini TTS error');
+            errors.push(`${attempt.model}: ${msg}`);
+          }
+        }
+        if (!audioBuffer && errors.length > 0) {
+          ttsErrorDetail = errors.join(' | ');
+          console.warn('[Google AI Voice synthesis notice]:', ttsErrorDetail);
         }
       }
 
-      const wordCount = text.split(/\s+/).length;
+      const wordCount = String(text).split(/\s+/).length;
       const estimatedDurationSec = Math.max(3, Math.round((wordCount / 140) * 60 / speed));
 
       if (audioBuffer) {
         const base64Audio = audioBuffer.toString('base64');
+        const measuredWavDurationSec = pcmByteLength > 0 ? Number((pcmByteLength / (24000 * 2)).toFixed(3)) : estimatedDurationSec;
 
         // If client accepts binary stream directly
         if (req.headers.accept?.includes('audio/')) {
@@ -659,10 +778,11 @@ Return JSON in this EXACT schema:
         return res.json({
           ok: true,
           provider: 'google.gemini',
-          model: 'gemini-3.1-flash-tts-preview',
+          model: 'gemini-3.8-flash-lite-tts',
           voice: googleVoiceName,
           text,
           speed,
+          duration_seconds: measuredWavDurationSec,
           estimated_duration_seconds: estimatedDurationSec,
           audio_format: 'wav',
           audio_base64: base64Audio,
@@ -672,7 +792,7 @@ Return JSON in this EXACT schema:
         });
       }
 
-      // If direct generation had transient issue, return structured ready format
+      // If direct generation had transient issue, return structured ready format with honest tts_error detail
       return res.json({
         ok: true,
         provider: 'google.gemini',
@@ -682,6 +802,7 @@ Return JSON in this EXACT schema:
         estimated_duration_seconds: estimatedDurationSec,
         audio_format: 'browser-speech',
         status: 'ready',
+        tts_error: ttsErrorDetail || 'Gemini TTS returned no inline audio data.',
         message: `Google AI Voice (${googleVoiceName}) prepared for playback`,
         audio_stream_url: ''
       });
@@ -721,7 +842,9 @@ Return JSON in this EXACT schema:
       const rawMsg = String(err?.message || 'Server-side Gemini generation failed');
       const isQuota = rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('quota');
       const isBusy = rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') || rawMsg.includes('high demand');
-      const statusCode = isQuota ? 429 : isBusy ? 503 : 500;
+      const isBadRequest = rawMsg.includes('400') || rawMsg.includes('INVALID_ARGUMENT');
+      const isForbidden = rawMsg.includes('403') || rawMsg.includes('PERMISSION_DENIED');
+      const statusCode = isQuota ? 429 : isBusy ? 503 : isBadRequest ? 400 : isForbidden ? 403 : 500;
       const friendlyMsg = isQuota
         ? 'Gemini daily free-tier quota was reached for this model. Please retry shortly or upgrade your Gemini API plan.'
         : isBusy
@@ -1054,12 +1177,16 @@ Return JSON in this EXACT schema:
   // 9. GITHUB CODING AGENT & SELF-HEALING WORKSPACE ENDPOINTS
   // ==========================================================================
 
+  app.get('/api/github/vixora-repo', (req, res) => {
+    res.json({ ok: true, vixoraRepo: getVixoraSelfRepo() });
+  });
+
   app.get('/api/github/status', async (req, res) => {
     try {
       const status = await getGitHubAuthStatus();
-      res.json({ ok: true, ...status });
+      res.json({ ok: true, vixoraRepo: getVixoraSelfRepo(), ...status });
     } catch (err: any) {
-      res.status(500).json({ ok: false, connected: false, error: err?.message || 'GitHub status check failed' });
+      res.status(500).json({ ok: false, connected: false, vixoraRepo: getVixoraSelfRepo(), error: err?.message || 'GitHub status check failed' });
     }
   });
 
@@ -1235,11 +1362,40 @@ Return JSON in this EXACT schema:
     }
   });
 
+  const activeCodingAgentRuns = new Map<string, AbortController>();
+
+  app.post('/api/coder/agent-stop', (req, res) => {
+    const { runId, abortAll } = req.body || {};
+    let stopped = 0;
+
+    if (typeof runId === 'string' && runId.trim()) {
+      const controller = activeCodingAgentRuns.get(runId.trim());
+      if (controller) {
+        controller.abort();
+        activeCodingAgentRuns.delete(runId.trim());
+        stopped = 1;
+      }
+    } else if (abortAll) {
+      for (const [id, controller] of activeCodingAgentRuns.entries()) {
+        controller.abort();
+        activeCodingAgentRuns.delete(id);
+        stopped += 1;
+      }
+    }
+
+    res.json({ ok: true, stopped });
+  });
+
   app.post('/api/coder/agent-run', async (req, res) => {
-    const { prompt, history, model, temperature, systemInstruction } = req.body || {};
+    const { prompt, history, model, temperature, systemInstruction, runId } = req.body || {};
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       return res.status(400).json({ ok: false, error: 'Field "prompt" is required.' });
     }
+
+    const activeRunId =
+      typeof runId === 'string' && runId.trim()
+        ? runId.trim()
+        : `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1248,17 +1404,26 @@ Return JSON in this EXACT schema:
     res.flushHeaders?.();
 
     const abortController = new AbortController();
+    activeCodingAgentRuns.set(activeRunId, abortController);
     let streamClosed = false;
 
+    const triggerAbort = () => {
+      streamClosed = true;
+      if (!abortController.signal.aborted) {
+        abortController.abort();
+      }
+    };
+
+    req.on('aborted', triggerAbort);
     res.on('close', () => {
       streamClosed = true;
       if (!res.writableEnded) {
-        abortController.abort();
+        triggerAbort();
       }
     });
 
     const emitEvent = (event: any) => {
-      if (streamClosed || res.writableEnded) return;
+      if (streamClosed || res.writableEnded || abortController.signal.aborted) return;
       try {
         res.write(`data: ${JSON.stringify(event)}\n\n`);
       } catch {
@@ -1280,15 +1445,18 @@ Return JSON in this EXACT schema:
         emit: emitEvent
       });
     } catch (err: any) {
-      emitEvent({
-        type: 'done',
-        summary: `Coding agent failed: ${err?.message || 'Unexpected error'}`,
-        modifiedFiles: [],
-        readFiles: [],
-        checksRun: [],
-        error: err?.message || 'Unexpected error'
-      });
+      if (!abortController.signal.aborted) {
+        emitEvent({
+          type: 'done',
+          summary: `Coding agent failed: ${err?.message || 'Unexpected error'}`,
+          modifiedFiles: [],
+          readFiles: [],
+          checksRun: [],
+          error: err?.message || 'Unexpected error'
+        });
+      }
     } finally {
+      activeCodingAgentRuns.delete(activeRunId);
       if (!streamClosed && !res.writableEnded) {
         res.end();
       }
@@ -1400,6 +1568,85 @@ Return JSON in this EXACT schema:
   });
 
   // ==========================================================================
+  // 11. IN-APP MINI APPS PLATFORM ENDPOINTS (NO GITHUB REQUIRED)
+  // ==========================================================================
+
+  app.get('/api/mini-apps', (req, res) => {
+    try {
+      const apps = listMiniApps();
+      res.json({ ok: true, count: apps.length, apps });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to load mini apps' });
+    }
+  });
+
+  app.get('/api/mini-apps/:id', (req, res) => {
+    const appItem = getMiniAppById(req.params.id);
+    if (!appItem) {
+      return res.status(404).json({ ok: false, error: 'Mini app not found' });
+    }
+    res.json({ ok: true, app: appItem });
+  });
+
+  app.post('/api/mini-apps/generate', async (req, res) => {
+    try {
+      const { prompt, name, category, existingAppId, existingHtml } = req.body || {};
+      if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+        return res.status(400).json({ ok: false, error: 'A prompt describing the mini app is required.' });
+      }
+      const created = await generateInAppMiniApp({
+        prompt,
+        name: typeof name === 'string' ? name : undefined,
+        category: typeof category === 'string' ? category : undefined,
+        existingAppId: typeof existingAppId === 'string' ? existingAppId : undefined,
+        existingHtml: typeof existingHtml === 'string' ? existingHtml : undefined,
+      });
+      res.json({ ok: true, app: created });
+    } catch (err: any) {
+      console.error('[MiniApp Generate Error]:', err);
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to generate mini app' });
+    }
+  });
+
+  app.post('/api/mini-apps', (req, res) => {
+    try {
+      const { id, name, description, category, icon, html, summary, prompt } = req.body || {};
+      if (!name || typeof name !== 'string' || !html || typeof html !== 'string') {
+        return res.status(400).json({ ok: false, error: 'Both "name" and "html" are required.' });
+      }
+      const saved = saveMiniApp({ id, name, description, category, icon, html, summary, prompt });
+      res.json({ ok: true, app: saved });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to save mini app' });
+    }
+  });
+
+  app.put('/api/mini-apps/:id', (req, res) => {
+    try {
+      const patch = req.body || {};
+      const updated = updateMiniApp(req.params.id, patch);
+      if (!updated) {
+        return res.status(404).json({ ok: false, error: 'Mini app not found' });
+      }
+      res.json({ ok: true, app: updated });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to update mini app' });
+    }
+  });
+
+  app.delete('/api/mini-apps/:id', (req, res) => {
+    try {
+      const removed = deleteMiniApp(req.params.id);
+      if (!removed) {
+        return res.status(404).json({ ok: false, error: 'Mini app not found' });
+      }
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to delete mini app' });
+    }
+  });
+
+  // ==========================================================================
   // VITE DEV MIDDLEWARE & PRODUCTION STATIC SERVING
   // ==========================================================================
 
@@ -1424,9 +1671,310 @@ Return JSON in this EXACT schema:
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Vixora Server] Video Engine running on http://0.0.0.0:${PORT}`);
-    console.log(`[Vixora Server] Endpoints: POST /api/public/v1/videos/create, GET /api/public/v1/videos/status`);
+  const httpServer = http.createServer(app);
+  const liveWss = new WebSocketServer({ noServer: true });
+
+  const liveToolDeclarations: FunctionDeclaration[] = [
+    {
+      name: 'navigateToTab',
+      description: 'Switch between different modules of the app.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          tab: {
+            type: Type.STRING,
+            description: 'The name of the tab to open: studio, scripts, videos, voiceover, more, contact, profile.',
+            enum: ['studio', 'scripts', 'videos', 'voiceover', 'more', 'contact', 'profile']
+          }
+        },
+        required: ['tab']
+      }
+    },
+    {
+      name: 'generateScript',
+      description: 'Generates a professional YouTube script based on a topic.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          topic: { type: Type.STRING, description: 'The topic for the video script.' }
+        },
+        required: ['topic']
+      }
+    },
+    {
+      name: 'sourceVideo',
+      description: 'Finds stock video clips based on a provided script text.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          script: { type: Type.STRING, description: 'The text script to find matching videos for.' }
+        },
+        required: ['script']
+      }
+    },
+    {
+      name: 'createFullAutopilotVideo',
+      description: 'Cooks the video automatically for a topic.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          topic: { type: Type.STRING, description: 'The topic/theme for the video.' }
+        },
+        required: ['topic']
+      }
+    },
+    {
+      name: 'configureAndCreateAutopilotVideo',
+      description: 'Cooks the video automatically with explicit user preferences for aspect ratio, duration, and search web trends.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          topic: { type: Type.STRING, description: 'The topic or theme for the video.' },
+          aspectRatio: {
+            type: Type.STRING,
+            description: 'The video frame shape: "vertical" (9:16 Shorts/Reels), "horizontal" (16:9 YouTube), or "square" (1:1).',
+            enum: ['vertical', 'horizontal', 'square']
+          },
+          duration: { type: Type.STRING, description: 'The target video duration e.g. "15s", "30s", "60s", or "2min".' },
+          useWebSearchTrends: { type: Type.BOOLEAN, description: 'Whether to search live Google web trends for fresh facts before scripting.' }
+        },
+        required: ['topic']
+      }
+    },
+    {
+      name: 'setVideoPreferences',
+      description: 'Updates default video layout settings like aspect ratio and target duration.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          aspectRatio: { type: Type.STRING, enum: ['vertical', 'horizontal', 'square'], description: 'Desired aspect ratio' },
+          duration: { type: Type.STRING, description: 'Desired video length e.g. "15s", "30s", "60s"' }
+        }
+      }
+    },
+    {
+      name: 'learnUserCustomSkill',
+      description: 'Saves a new custom skill, workflow preference, or brand rule learned from the user into Vixora AI skill memory.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          skillName: { type: Type.STRING, description: 'Name of the skill or rule learned, e.g. "Forex 9:16 30s Fast Pace"' },
+          skillDescription: { type: Type.STRING, description: 'Detailed explanation of what the user wants for this skill.' },
+          preferenceData: { type: Type.STRING, description: 'Additional JSON or key-value preferences.' },
+          category: { type: Type.STRING, enum: ['format', 'voice', 'style', 'custom'] }
+        },
+        required: ['skillName', 'skillDescription']
+      }
+    },
+    {
+      name: 'searchWebTrends',
+      description: 'Searches live Google web trends for fresh breaking news or facts about a topic.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          query: { type: Type.STRING, description: 'The search query or topic.' }
+        },
+        required: ['query']
+      }
+    }
+  ];
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const reqPath = (request.url || '').split('?')[0];
+      if (reqPath === '/ws/live') {
+        liveWss.handleUpgrade(request, socket, head, (ws) => {
+          liveWss.emit('connection', ws, request);
+        });
+      } else {
+        socket.destroy();
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  liveWss.on('connection', (clientWs: WebSocket) => {
+    let liveSession: any = null;
+    let isClosing = false;
+    let isStarting = false;
+
+    const sendToClient = (payload: Record<string, any>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.send(JSON.stringify(payload));
+        } catch {}
+      }
+    };
+
+    const cleanupLiveSession = () => {
+      isClosing = true;
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {}
+        liveSession = null;
+      }
+    };
+
+    clientWs.on('message', async (rawData) => {
+      if (isClosing) return;
+      let msg: any = null;
+      try {
+        msg = JSON.parse(rawData.toString());
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'start') {
+        if (liveSession || isStarting) return;
+        isStarting = true;
+
+        const apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
+        if (!apiKey) {
+          sendToClient({
+            type: 'error',
+            message: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.'
+          });
+          clientWs.close();
+          return;
+        }
+
+        const userFullName = typeof msg.userFullName === 'string' && msg.userFullName.trim() ? msg.userFullName.trim() : 'Creator';
+        const voiceName = typeof msg.voiceName === 'string' && msg.voiceName.trim() ? msg.voiceName.trim() : 'Kore';
+
+        try {
+          const liveAi = new GoogleGenAI({
+            apiKey,
+            apiVersion: 'v1beta',
+            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+          });
+
+          const session = await liveAi.live.connect({
+            model: 'gemini-3.8-live',
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: { prebuiltVoiceConfig: { voiceName } }
+              },
+              outputAudioTranscription: {},
+              inputAudioTranscription: {},
+              tools: [{ functionDeclarations: liveToolDeclarations }],
+              systemInstruction: `You are 'Vixora' (Visora AI), the energetic, vibrant, warm, and brilliant Nigerian AI Creator Assistant & Video Producer! Address the user warmly by name (${userFullName}). Your voice and vibe are lively, witty, supportive, creative, and enthusiastic with authentic warm Nigerian energy. Speak dynamically and concisely. No asterisks (*).
+
+CRITICAL CALL INITIATION RULE:
+When the live session connects, YOU MUST START THE CONVERSATION FIRST! Greet ${userFullName} with your signature energetic Nigerian Vixora persona, welcome them to the live studio call, and ask what video topic or content idea you two are building today!
+
+INTERACTIVE VIDEO CREATION FLOW:
+1. When the user asks you to make, create, generate, or cook a video, ask or confirm Topic, Aspect Ratio (9:16 Vertical or 16:9 Horizontal), and Duration (15s, 30s, 60s, or 2min), then call 'configureAndCreateAutopilotVideo'.
+2. When the user teaches you a preference, rule, or workflow, call 'learnUserCustomSkill' to save it.`
+            },
+            callbacks: {
+              onopen: () => {
+                sendToClient({ type: 'ready' });
+              },
+              onmessage: (message: LiveServerMessage) => {
+                if (isClosing) return;
+                const serverContent = message.serverContent;
+                if (serverContent?.outputTranscription?.text) {
+                  sendToClient({ type: 'output_transcript', text: serverContent.outputTranscription.text });
+                }
+                if (serverContent?.inputTranscription?.text) {
+                  sendToClient({ type: 'input_transcript', text: serverContent.inputTranscription.text });
+                }
+                if (serverContent?.interrupted) {
+                  sendToClient({ type: 'interrupted' });
+                }
+                for (const part of serverContent?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    sendToClient({ type: 'audio', data: part.inlineData.data });
+                  }
+                }
+                if (message.toolCall?.functionCalls?.length) {
+                  sendToClient({ type: 'tool_call', functionCalls: message.toolCall.functionCalls });
+                }
+              },
+              onerror: (err: any) => {
+                console.error('[Server Live API error]:', err?.message || err);
+                sendToClient({
+                  type: 'error',
+                  message: err?.message || 'Live voice connection encountered an error.'
+                });
+              },
+              onclose: () => {
+                sendToClient({ type: 'closed' });
+                if (clientWs.readyState === WebSocket.OPEN) {
+                  clientWs.close();
+                }
+              }
+            }
+          });
+
+          if (isClosing) {
+            try { session.close(); } catch {}
+            return;
+          }
+
+          liveSession = session;
+          try {
+            session.sendClientContent({
+              turns: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: `[System Event: Live voice call connected. Speak first right now to greet ${userFullName} warmly in your signature energetic Nigerian Vixora persona and ask what video or app idea we are creating today.]`
+                    }
+                  ]
+                }
+              ],
+              turnComplete: true
+            });
+          } catch {}
+        } catch (connectErr: any) {
+          console.error('[Live API connect failure]:', connectErr?.message || connectErr);
+          sendToClient({
+            type: 'error',
+            message: connectErr?.message || 'Failed to establish live Gemini voice session.'
+          });
+          clientWs.close();
+        } finally {
+          isStarting = false;
+        }
+        return;
+      }
+
+      if (!liveSession) return;
+
+      if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0) {
+        try {
+          liveSession.sendRealtimeInput({
+            audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' }
+          });
+        } catch {}
+        return;
+      }
+
+      if (msg.type === 'tool_response' && Array.isArray(msg.functionResponses)) {
+        try {
+          liveSession.sendToolResponse({ functionResponses: msg.functionResponses });
+        } catch {}
+        return;
+      }
+
+      if (msg.type === 'stop') {
+        cleanupLiveSession();
+        clientWs.close();
+      }
+    });
+
+    clientWs.on('close', cleanupLiveSession);
+    clientWs.on('error', cleanupLiveSession);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`[Vixora Server] Video Engine & Live WS running on http://0.0.0.0:${PORT}`);
+    console.log(`[Vixora Server] Endpoints: POST /api/public/v1/videos/create, GET /api/public/v1/videos/status, WS /ws/live`);
   });
 }
 

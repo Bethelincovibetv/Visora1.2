@@ -35,6 +35,41 @@ const CONSOLE_BRIDGE_SCRIPT = (previewId: string) => `
 (function() {
   if (window.__vixoraConsoleHooked) return;
   window.__vixoraConsoleHooked = true;
+  // Safe in-memory storage & history shim so srcDoc sandboxes never throw SecurityError
+  try {
+    var testKey = '__vx_test__';
+    window.localStorage.setItem(testKey, '1');
+    window.localStorage.removeItem(testKey);
+  } catch (e) {
+    var createMemStorage = function() {
+      var store = Object.create(null);
+      return {
+        getItem: function(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+        setItem: function(k, v) { store[String(k)] = String(v); },
+        removeItem: function(k) { delete store[String(k)]; },
+        clear: function() { store = Object.create(null); },
+        key: function(i) { return Object.keys(store)[i] || null; },
+        get length() { return Object.keys(store).length; }
+      };
+    };
+    try { Object.defineProperty(window, 'localStorage', { value: createMemStorage(), configurable: true }); } catch (_) {}
+    try { Object.defineProperty(window, 'sessionStorage', { value: createMemStorage(), configurable: true }); } catch (_) {}
+  }
+  try {
+    var origPush = window.history && window.history.pushState;
+    var origReplace = window.history && window.history.replaceState;
+    if (origPush) {
+      window.history.pushState = function() {
+        try { return origPush.apply(window.history, arguments); } catch (_) {}
+      };
+    }
+    if (origReplace) {
+      window.history.replaceState = function() {
+        try { return origReplace.apply(window.history, arguments); } catch (_) {}
+      };
+    }
+  } catch (_) {}
+
   var PID = ${JSON.stringify(previewId)};
   function serialize(args) {
     try {
@@ -113,16 +148,21 @@ function buildLiveHtmlFromFiles(
     return '';
   }
 
+  // If this is an uncompiled Vite module index.html without baseHtml fallback, do not render blank screen
+  if (!baseHtml && /<script[^>]+src=["'][^"']*\.(tsx?|jsx)["'][^>]*>/i.test(html)) {
+    return '';
+  }
+
   const cssFiles = files.filter(f => /\.css$/i.test(f.path));
   const jsFiles = files.filter(f => /\.(js|mjs)$/i.test(f.path) && !/config/i.test(f.path));
 
-  if (cssFiles.length > 0 && hasEdits) {
+  if (cssFiles.length > 0 && (hasEdits || !baseHtml)) {
     const combinedCss = cssFiles.map(resolveContent).join('\n\n');
     const styleBlock = `<style data-vixora-live-css="true">\n${combinedCss}\n</style>`;
     if (/<link[^>]+rel=["']stylesheet["'][^>]*>/i.test(html)) {
-      html = html.replace(/<link[^>]+rel=["']stylesheet["'][^>]*>/gi, '');
+      html = html.replace(/<link[^>]+rel=["']stylesheet["'][^>]*href=["'](?!https?:\/\/)[^"']+["'][^>]*>/gi, '');
     }
-    if (/<style[^>]*>[\s\S]*?<\/style>/i.test(html)) {
+    if (hasEdits && /<style[^>]*>[\s\S]*?<\/style>/i.test(html)) {
       html = html.replace(/<style[^>]*>[\s\S]*?<\/style>/i, styleBlock);
     } else if (/<\/head>/i.test(html)) {
       html = html.replace(/<\/head>/i, `${styleBlock}\n</head>`);
@@ -131,11 +171,11 @@ function buildLiveHtmlFromFiles(
     }
   }
 
-  if (jsFiles.length > 0 && hasEdits) {
+  if (jsFiles.length > 0 && (hasEdits || !baseHtml)) {
     const combinedJs = jsFiles.map(resolveContent).join('\n\n');
     const scriptBlock = `<script data-vixora-live-js="true">\n${combinedJs}\n</script>`;
     let replacedScript = false;
-    html = html.replace(/<script([^>]+)src=["'][^"']+["']([^>]*)>\s*<\/script>/gi, (full, before, after) => {
+    html = html.replace(/<script([^>]+)src=["'][^"']+["']([^>]*)>\s*<\/script>/gi, (full) => {
       if (/https?:\/\//i.test(full)) return full;
       if (!replacedScript) {
         replacedScript = true;
@@ -144,7 +184,7 @@ function buildLiveHtmlFromFiles(
       return '';
     });
     if (!replacedScript) {
-      if (/<body[^>]*>[\s\S]*<script(?![^>]*src=)[^>]*>[\s\S]*?<\/script>/i.test(html)) {
+      if (hasEdits && /<body[^>]*>[\s\S]*<script(?![^>]*src=)[^>]*>[\s\S]*?<\/script>/i.test(html)) {
         html = html.replace(
           /<script(?![^>]*src=)[^>]*>[\s\S]*?<\/script>/i,
           scriptBlock
@@ -211,6 +251,8 @@ export const LovableDeveloperPreview: React.FC<LovableDeveloperPreviewProps> = (
   const [isDeployingEdits, setIsDeployingEdits] = useState(false);
   const [deployFeedback, setDeployFeedback] = useState<{ ok: boolean; text: string; url?: string } | null>(null);
   const [vixoraAppPath, setVixoraAppPath] = useState<string>('/studio');
+  const [isIframeLoading, setIsIframeLoading] = useState<boolean>(false);
+  const [iframeLoadError, setIframeLoadError] = useState<string | null>(null);
 
   const blobUrlRef = useRef<string | null>(null);
   const [blobPreviewUrl, setBlobPreviewUrl] = useState<string>('');
@@ -223,24 +265,6 @@ export const LovableDeveloperPreview: React.FC<LovableDeveloperPreviewProps> = (
     }
   }, [previewReloadSignal]);
 
-  // Keep source mode synchronized when switching projects
-  useEffect(() => {
-    setSelectedFileIndex(0);
-    setDeployFeedback(null);
-    setConsoleLogs([]);
-    if (!activeProject) {
-      setSourceMode('vixora');
-      return;
-    }
-    if (activeProject.result.previewHtml || (activeProject.result.files && activeProject.result.files.length > 0)) {
-      setSourceMode('sandbox');
-    } else if (activeProject.result.liveUrl || activeProject.result.pagesUrl) {
-      setSourceMode('live');
-    } else {
-      setSourceMode('vixora');
-    }
-  }, [activeProject?.id]);
-
   const compiledHtml = useMemo(() => {
     if (!activeProject) return '';
     return buildLiveHtmlFromFiles(
@@ -250,6 +274,31 @@ export const LovableDeveloperPreview: React.FC<LovableDeveloperPreviewProps> = (
       activeProject.id
     );
   }, [activeProject, projectFiles, editedFiles]);
+
+  // Keep source mode synchronized when switching projects
+  useEffect(() => {
+    setSelectedFileIndex(0);
+    setDeployFeedback(null);
+    setConsoleLogs([]);
+    if (!activeProject) {
+      setSourceMode('vixora');
+      return;
+    }
+    const canRenderHtmlSandbox = Boolean(
+      activeProject.result.previewHtml ||
+        (activeProject.result.files &&
+          activeProject.result.files.some(
+            f => /\.html?$/i.test(f.path) && !/<script[^>]+src=["'][^"']*\.(tsx?|jsx)["']/i.test(f.content)
+          ))
+    );
+    if (canRenderHtmlSandbox) {
+      setSourceMode('sandbox');
+    } else if (activeProject.result.liveUrl || activeProject.result.pagesUrl) {
+      setSourceMode('live');
+    } else {
+      setSourceMode('vixora');
+    }
+  }, [activeProject?.id]);
 
   const instrumentedSrcDoc = useMemo(() => {
     if (!compiledHtml || !activeProject) return '';
@@ -298,9 +347,25 @@ export const LovableDeveloperPreview: React.FC<LovableDeveloperPreviewProps> = (
     return () => window.removeEventListener('message', handleMessage);
   }, [activeProject?.id]);
 
+  // Track iframe load & safety timeout whenever preview URL or HTML changes
+  useEffect(() => {
+    if (viewTab !== 'preview' && viewTab !== 'split') {
+      setIsIframeLoading(false);
+      return;
+    }
+    setIsIframeLoading(true);
+    setIframeLoadError(null);
+    const timer = window.setTimeout(() => {
+      setIsIframeLoading(false);
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [sourceMode, vixoraAppPath, iframeRefreshKey, activeProject?.id, liveExternalUrl, viewTab]);
+
   // Clear logs on explicit iframe reload
   const handleReloadPreview = () => {
     setConsoleLogs([]);
+    setIframeLoadError(null);
+    setIsIframeLoading(true);
     setIframeRefreshKey(k => k + 1);
   };
 
@@ -425,6 +490,7 @@ export const LovableDeveloperPreview: React.FC<LovableDeveloperPreviewProps> = (
   };
 
   const vixoraOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const vixoraEmbedSrc = `${vixoraOrigin}${vixoraAppPath}${vixoraAppPath.includes('?') ? '&' : '?'}vixoraPreview=1`;
   const activeAddressLabel =
     sourceMode === 'live' && liveExternalUrl
       ? liveExternalUrl
@@ -531,23 +597,71 @@ export const LovableDeveloperPreview: React.FC<LovableDeveloperPreviewProps> = (
         )}
 
         <div
-          className={`bg-white overflow-hidden transition-all duration-200 ${frameHeightClass}`}
+          className={`relative bg-white overflow-hidden transition-all duration-200 ${frameHeightClass}`}
           style={{ width: frameMaxWidth, maxWidth: '100%' }}
         >
+          {isIframeLoading && (
+            <div className="absolute inset-0 z-10 bg-slate-950/75 backdrop-blur-sm flex flex-col items-center justify-center gap-2 text-white pointer-events-none">
+              <i className="fa-solid fa-circle-notch animate-spin text-orange-400 text-lg"></i>
+              <span className="text-xs font-semibold text-slate-200">Loading app preview...</span>
+            </div>
+          )}
+
+          {iframeLoadError && (
+            <div className="absolute top-2 left-2 right-2 z-20 px-3 py-2 rounded-xl bg-amber-950/95 border border-amber-500/40 text-amber-100 text-xs flex flex-wrap items-center justify-between gap-2 shadow-lg">
+              <span>{iframeLoadError}</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleReloadPreview}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 font-bold text-[11px] cursor-pointer"
+                >
+                  Retry
+                </button>
+                {openInTabHref !== '#' && (
+                  <a
+                    href={openInTabHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/20 text-white font-semibold text-[11px]"
+                  >
+                    Open Tab
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
           {showLiveUrl ? (
             <iframe
               key={`live-${activeProject?.id}-${iframeRefreshKey}-${liveExternalUrl}`}
               title={`${result?.title || 'Live App'} Preview`}
               src={liveExternalUrl}
               allow="camera; microphone; display-capture; clipboard-write;"
+              onLoad={() => {
+                setIsIframeLoading(false);
+                setIframeLoadError(null);
+              }}
+              onError={() => {
+                setIsIframeLoading(false);
+                setIframeLoadError('External site blocked iframe embedding. Use Open Tab to view it directly.');
+              }}
               className="w-full h-full border-0 bg-white"
             />
           ) : showVixoraEmbed ? (
             <iframe
               key={`vixora-${iframeRefreshKey}-${vixoraAppPath}`}
               title="Vixora Studio App Preview"
-              src={`${vixoraOrigin}${vixoraAppPath}`}
+              src={vixoraEmbedSrc}
               allow="camera; microphone; display-capture; clipboard-write;"
+              onLoad={() => {
+                setIsIframeLoading(false);
+                setIframeLoadError(null);
+              }}
+              onError={() => {
+                setIsIframeLoading(false);
+                setIframeLoadError('Could not load Vixora Studio preview frame.');
+              }}
               className="w-full h-full border-0 bg-slate-950"
             />
           ) : (
@@ -555,7 +669,11 @@ export const LovableDeveloperPreview: React.FC<LovableDeveloperPreviewProps> = (
               key={`sandbox-${activeProject?.id}-${iframeRefreshKey}-${hasUnsavedFileEdits ? 'edited' : 'base'}`}
               title={`${result?.title || 'App'} Sandbox Preview`}
               srcDoc={instrumentedSrcDoc}
-              sandbox="allow-scripts allow-forms allow-modals allow-popups"
+              sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
+              onLoad={() => {
+                setIsIframeLoading(false);
+                setIframeLoadError(null);
+              }}
               className="w-full h-full border-0 bg-white"
             />
           )}

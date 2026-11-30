@@ -1,7 +1,6 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { GoogleGenAI, Modality, LiveServerMessage, Type, FunctionDeclaration } from "@google/genai";
 import { UserProfile, Bank, Project } from './types';
 import { VideoSequencer, SourcedVideo } from './components/VideoSequencer';
 import { VixoraContentMaster } from './components/VixoraContentMaster';
@@ -17,13 +16,15 @@ import { VoiceSelectorField } from './components/VoiceSelectorField';
 import { VoiceSelectorModal } from './components/VoiceSelectorModal';
 import { AiDirectorConsole } from './components/AiDirectorConsole';
 import { FlyerToVideoStudio } from './components/FlyerToVideoStudio';
+import { MiniAppsStudio } from './components/MiniAppsStudio';
+import { TeacherNgoziVideoLab } from './components/TeacherNgoziVideoLab';
 import { 
   DirectorPlan, 
   DirectorStyle,
   analyzeAndDirectVideo, 
   generateHeuristicDirectorPlan 
 } from './services/aiDirectorService';
-import { VixoraAppContext } from './services/vixoraAgentTools';
+import { VixoraAppContext, VixoraMiniAppItem } from './services/vixoraAgentTools';
 import { PRESET_MUSIC_TRACKS, VOICE_AVATAR_OPTIONS } from './constants';
 import { synthesizeFishAudio, FISH_AUDIO_VOICES } from './services/fishAudioService';
 import { playProceduralSFX } from './sfxLibrary';
@@ -31,6 +32,7 @@ import {
   syncSaveCreatedVideo, 
   syncFetchCreatedVideos, 
   syncSaveVoiceover, 
+  syncDeleteVoiceover,
   syncFetchVoiceovers,
   syncSaveProject,
   syncFetchProjects,
@@ -298,13 +300,67 @@ const App: React.FC = () => {
   const [user, setUser] = useState<(UserProfile & { apiKey?: string }) | null>(null);
   const [loading, setLoading] = useState(true);
   const [appError, setAppError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'studio' | 'autopilot' | 'voiceover' | 'scripts' | 'profile' | 'more' | 'videos' | 'contact' | 'tools' | 'chat' | 'developer' | 'bgmusic' | 'flyer-ad'>('studio');
+  const [activeTab, setActiveTab] = useState<'studio' | 'autopilot' | 'voiceover' | 'scripts' | 'profile' | 'more' | 'videos' | 'contact' | 'tools' | 'chat' | 'developer' | 'bgmusic' | 'flyer-ad' | 'mini-apps' | 'ngozi-lab'>('studio');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const [showAccessibilityModal, setShowAccessibilityModal] = useState(false);
   const [showGlobalApiModal, setShowGlobalApiModal] = useState(false);
   const [showNativeExportModal, setShowNativeExportModal] = useState(false);
   const [isChatDevPreviewOpen, setIsChatDevPreviewOpen] = useState(false);
+  const [pendingNgoziLesson, setPendingNgoziLesson] = useState<any>(null);
+
+  // In-App Mini Apps State (persisted locally + synced with /api/mini-apps)
+  const [miniApps, setMiniApps] = useState<VixoraMiniAppItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('vixora_mini_apps_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
+  const [selectedMiniAppId, setSelectedMiniAppId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('vixora_mini_apps_v1', JSON.stringify(miniApps));
+    } catch {}
+  }, [miniApps]);
+
+  useEffect(() => {
+    fetch('/api/mini-apps')
+      .then(res => res.json())
+      .then(data => {
+        if (data?.ok && Array.isArray(data.apps)) {
+          setMiniApps(prev => {
+            const byId = new Map<string, VixoraMiniAppItem>();
+            data.apps.forEach((a: VixoraMiniAppItem) => byId.set(a.id, a));
+            prev.forEach((a) => {
+              if (!byId.has(a.id)) byId.set(a.id, a);
+            });
+            return Array.from(byId.values()).sort(
+              (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+            );
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleSaveMiniApp = (app: VixoraMiniAppItem) => {
+    setMiniApps(prev => {
+      const filtered = prev.filter(item => item.id !== app.id);
+      return [app, ...filtered];
+    });
+  };
+
+  const handleDeleteMiniApp = (id: string) => {
+    setMiniApps(prev => prev.filter(item => item.id !== id));
+    if (selectedMiniAppId === id) {
+      setSelectedMiniAppId(null);
+    }
+  };
 
   // Helper to map tab identifier to canonical URL path
   const getTabPath = (tab: string) => {
@@ -315,6 +371,8 @@ const App: React.FC = () => {
       case 'voiceover': return '/voiceover';
       case 'bgmusic': return '/bgmusic';
       case 'flyer-ad': return '/flyer-ad';
+      case 'mini-apps': return '/mini-apps';
+      case 'ngozi-lab': return '/ngozi-lab';
       case 'more': return '/growth';
       case 'tools': return '/tools';
       case 'developer': return '/developer';
@@ -334,6 +392,16 @@ const App: React.FC = () => {
     }
   };
 
+  const handleOpenMiniApp = (appId: string) => {
+    setSelectedMiniAppId(appId);
+    handleSelectTab('mini-apps');
+  };
+
+  const handleOpenNgoziLesson = (lesson: any) => {
+    setPendingNgoziLesson(lesson);
+    handleSelectTab('ngozi-lab');
+  };
+
   // Synchronize URL changes (e.g. direct address bar entry, browser back/forward) to activeTab
   useEffect(() => {
     const rawPath = location.pathname.toLowerCase().replace(/\/$/, '') || '/';
@@ -341,6 +409,10 @@ const App: React.FC = () => {
       setActiveTab('studio');
     } else if (rawPath === '/chat' || rawPath === '/ai' || rawPath === '/assistant' || rawPath === '/conversation') {
       setActiveTab('chat');
+    } else if (rawPath === '/mini-apps' || rawPath === '/miniapp' || rawPath === '/apps') {
+      setActiveTab('mini-apps');
+    } else if (rawPath === '/ngozi-lab' || rawPath === '/teacher-ngozi-lab' || rawPath === '/ngozi') {
+      setActiveTab('ngozi-lab');
     } else if (rawPath === '/flyer-ad' || rawPath === '/flyer' || rawPath === '/ad-studio') {
       setActiveTab('flyer-ad');
     } else if (rawPath === '/videos' || rawPath === '/creator' || rawPath === '/video-creator') {
@@ -803,7 +875,9 @@ const App: React.FC = () => {
     };
     setUserSkills(prev => {
       const updated = [newSkill, ...prev];
-      localStorage.setItem('vixora_user_skills', JSON.stringify(updated));
+      try {
+        localStorage.setItem('vixora_user_skills', JSON.stringify(updated));
+      } catch {}
       return updated;
     });
     return newSkill;
@@ -834,7 +908,9 @@ const App: React.FC = () => {
     };
     setCreatedVideos(prev => {
       const updated = [newVideoItem, ...prev];
-      localStorage.setItem('ggd_created_videos', JSON.stringify(updated));
+      try {
+        localStorage.setItem('ggd_created_videos', JSON.stringify(updated));
+      } catch {}
       return updated;
     });
   };
@@ -982,9 +1058,10 @@ const App: React.FC = () => {
 
   useEffect(() => {
     try {
-      // Check for remote display & embed parameters (?embed=creator | chat | scripts | voiceover)
+      // Check for remote display & embed parameters (?embed=creator | chat | scripts | voiceover) or internal preview (?vixoraPreview=1)
       const urlParams = new URLSearchParams(window.location.search);
       const embedParam = urlParams.get('embed');
+      const isVixoraPreview = urlParams.get('vixoraPreview') === '1';
       const apiKeyParam = urlParams.get('apiKey') || urlParams.get('api_key') || urlParams.get('apikey');
       const themeParam = urlParams.get('theme');
 
@@ -992,13 +1069,15 @@ const App: React.FC = () => {
         setThemeMode(themeParam);
       }
 
-      if (embedParam) {
-        // Zero-friction instant access for remote embedded websites
+      if (embedParam || isVixoraPreview) {
+        // Zero-friction instant access for embedded previews & remote widgets
+        const rawEnvKey = process.env.GEMINI_API_KEY || process.env.API_KEY || '';
+        const safeEnvKey = isInvalidOrLeakedKey(rawEnvKey) ? '' : rawEnvKey;
         const remoteGuestUser: UserProfile = {
-          fullName: 'Remote Creator',
-          email: 'guest@remote-embed.vixora',
+          fullName: isVixoraPreview ? 'Creator' : 'Remote Creator',
+          email: isVixoraPreview ? 'creator@vixora.studio' : 'guest@remote-embed.vixora',
           phone: '',
-          apiKey: apiKeyParam || process.env.GEMINI_API_KEY || process.env.API_KEY || '',
+          apiKey: apiKeyParam || safeEnvKey,
           niche: 'general'
         };
         setUser(remoteGuestUser);
@@ -1013,7 +1092,9 @@ const App: React.FC = () => {
           setActiveTab('scripts');
         } else if (embedParam === 'developer' || embedParam === 'api') {
           setActiveTab('developer');
-        } else {
+        } else if (embedParam === 'creator') {
+          setActiveTab('videos');
+        } else if (!isVixoraPreview) {
           setActiveTab('studio');
         }
 
@@ -1810,7 +1891,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
     }
     const updated = voiceoverHistory.filter(item => item.id !== id);
     setVoiceoverHistory(updated);
-    localStorage.setItem('vixora_voiceover_history', JSON.stringify(updated));
+    syncDeleteVoiceover(id);
   };
 
   const handleGenerateVoiceover = async (overrideText?: string) => {
@@ -2058,6 +2139,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
     aspectRatio?: 'vertical' | 'horizontal' | 'square';
     duration?: string;
     useWebSearchTrends?: boolean;
+    signal?: AbortSignal;
     onProgress?: (progress: {
       step: number;
       totalSteps: number;
@@ -2067,6 +2149,13 @@ Structure: Full Masterclass / In-depth Documentary Script.
       isComplete: boolean;
     }) => void;
   }) => {
+    const checkAborted = () => {
+      if (options.signal?.aborted) {
+        throw new DOMException('Aborted by user', 'AbortError');
+      }
+    };
+    checkAborted();
+
     const topic = options.topic.trim();
     const ratio = options.aspectRatio || videoRatio || 'vertical';
     const duration = options.duration || targetVideoDuration || '30s';
@@ -2087,6 +2176,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
     });
 
     await new Promise(r => setTimeout(r, 600));
+    checkAborted();
 
     // Step 2: Viral Script Drafting
     options.onProgress?.({
@@ -2104,6 +2194,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
     } catch (e) {
       console.warn("Script generation in chat agent note:", e);
     }
+    checkAborted();
 
     if (!scriptText || scriptText.trim().length < 15) {
       scriptText = `Stop scrolling right now. If you want to master ${topic}, here is the rule 99% of people completely ignore. Focus on daily consistency over random intensity. When you apply this one principle, your results will compound exponentially. Save this video and share it with someone who needs to hear this today.`;
@@ -2144,6 +2235,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
     } catch (e) {
       console.warn("Scene queries AI fallback:", e);
     }
+    checkAborted();
 
     const targetQueryCount = Math.max(sentenceBeats.length, sceneCount);
     for (let b = sceneQueries.length; b < targetQueryCount; b++) {
@@ -2157,9 +2249,11 @@ Structure: Full Masterclass / In-depth Documentary Script.
     const matchedClips: SourcedVideo[] = [];
 
     for (let i = 0; i < sceneQueries.length; i++) {
+      checkAborted();
       const query = sceneQueries[i];
       const beatText = sentenceBeats[i] || sentenceBeats[i % Math.max(1, sentenceBeats.length)] || scriptText;
       const { clip } = await scoreAndFetchBeatVisual(beatText, query, orientationParam, PEXELS_API_KEY, usedIds, i);
+      checkAborted();
       matchedClips.push({
         id: typeof clip.id === 'number' ? clip.id : parseInt(String(clip.id).replace(/\D/g, '') || String(1000 + i)),
         url: clip.url,
@@ -2176,6 +2270,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
     }
 
     setSourcedVideos(matchedClips);
+    checkAborted();
 
     // Step 4: Neural Voiceover Audio Synthesis
     options.onProgress?.({
@@ -2214,14 +2309,14 @@ Structure: Full Masterclass / In-depth Documentary Script.
       console.warn("Voiceover synthesis error in chat agent:", e);
     }
 
-    // Step 5: Final Timeline Assembly & Persistence
+    // Step 5: Master Timeline Compilation & Persistence
     options.onProgress?.({
       step: 5,
       totalSteps: 5,
-      stepName: 'Master Timeline Assembly & Video Finalization',
-      detail: 'Assembling scene sequences, syncing dynamic subtitles, and saving to your library...',
-      percent: 100,
-      isComplete: true
+      stepName: 'Master Timeline Assembly & Video Compilation',
+      detail: 'Compiling scenes, captions, transitions, and narration into a packaged MP4...',
+      percent: 92,
+      isComplete: false
     });
 
     const primaryClip = matchedClips[0];
@@ -2229,12 +2324,73 @@ Structure: Full Masterclass / In-depth Documentary Script.
     const primaryVideoUrl = bestVideoFile?.link || primaryClip?.url || primaryClip?.image || '';
     const previewImg = primaryClip?.image || '';
 
+    const sceneListForCard = matchedClips.map((c, idx) => ({
+      id: c.id,
+      title: c.title || `Scene ${idx + 1}: ${c.searchQuery || topic}`,
+      thumbnail: c.image,
+      videoUrl: c.video_files?.[0]?.link || c.url,
+      query: c.searchQuery,
+      duration: c.duration
+    }));
+
+    let finalVideoUrl = primaryVideoUrl;
+    let finalDownloadUrl = '';
+    let isCompiledPackage = false;
+
+    try {
+      const compileRes = await fetch('/api/videos/compile-export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: options.signal,
+        body: JSON.stringify({
+          topic,
+          script: scriptText,
+          aspect_ratio: ratio,
+          duration,
+          resolution: '720p',
+          scenes: sceneListForCard.map(s => ({
+            title: s.title,
+            thumbnail: s.thumbnail,
+            videoUrl: s.videoUrl,
+            duration: s.duration
+          })),
+          voiceoverDataUrl: voiceAudioUrl || undefined,
+          voice: selectedVoice || 'Kore'
+        })
+      });
+      checkAborted();
+      if (compileRes.ok) {
+        const compileData = await compileRes.json();
+        if (compileData?.ok && compileData?.result?.videoUrl) {
+          finalVideoUrl = compileData.result.videoUrl;
+          finalDownloadUrl = compileData.result.downloadUrl || compileData.result.videoUrl;
+          isCompiledPackage = true;
+        }
+      }
+    } catch (compileErr) {
+      checkAborted();
+      console.warn('Chat agent FFmpeg compile fallback:', compileErr);
+    }
+
+    checkAborted();
+
+    options.onProgress?.({
+      step: 5,
+      totalSteps: 5,
+      stepName: 'Master Timeline Assembly & Video Finalization',
+      detail: isCompiledPackage
+        ? 'Packaged compiled MP4 ready with synced captions and narration!'
+        : 'Assembling scene sequences and saving to your library...',
+      percent: 100,
+      isComplete: true
+    });
+
     const newVideoId = `vid_${Date.now()}`;
     const newVideo: CreatedVideo = {
       id: newVideoId,
       topic: topic,
       scriptText: scriptText,
-      videoUrl: primaryVideoUrl,
+      videoUrl: finalVideoUrl,
       date: new Date().toLocaleDateString(undefined, {
         month: 'short',
         day: 'numeric',
@@ -2243,7 +2399,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
       }),
       aspectRatio: ratio,
       duration: duration,
-      resolution: '1080p',
+      resolution: isCompiledPackage ? '720p' : '1080p',
       format: 'mp4'
     };
 
@@ -2256,18 +2412,13 @@ Structure: Full Masterclass / In-depth Documentary Script.
       id: newVideoId,
       topic,
       scriptText,
-      videoUrl: primaryVideoUrl,
+      videoUrl: finalVideoUrl,
+      downloadUrl: finalDownloadUrl || undefined,
+      isCompiledPackage,
       previewImageUrl: previewImg,
       aspectRatio: ratio,
       duration,
-      scenes: matchedClips.map((c, idx) => ({
-        id: c.id,
-        title: c.title || `Scene ${idx + 1}: ${c.searchQuery || topic}`,
-        thumbnail: c.image,
-        videoUrl: c.video_files?.[0]?.link || c.url,
-        query: c.searchQuery,
-        duration: c.duration
-      })),
+      scenes: sceneListForCard,
       voiceoverUrl: voiceAudioUrl,
       voiceName: selectedVoice || 'Kore',
       createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -2283,11 +2434,38 @@ Structure: Full Masterclass / In-depth Documentary Script.
     }
     if (videoData.aspectRatio) setVideoRatio(videoData.aspectRatio);
     if (videoData.duration) setTargetVideoDuration(videoData.duration);
+    if (Array.isArray(videoData.scenes) && videoData.scenes.length > 0) {
+      const ratioWidth = videoData.aspectRatio === 'horizontal' ? 1280 : 720;
+      const ratioHeight = videoData.aspectRatio === 'vertical' ? 1280 : 720;
+      const restoredClips: SourcedVideo[] = videoData.scenes.map((scene: any, idx: number) => ({
+        id: scene.id ?? `studio_scene_${Date.now()}_${idx}`,
+        url: scene.videoUrl || scene.thumbnail || '',
+        image: scene.thumbnail || videoData.previewImageUrl || '',
+        duration: typeof scene.duration === 'number' && scene.duration > 0 ? scene.duration : 5,
+        title: scene.title || `Scene ${idx + 1}`,
+        searchQuery: scene.query || videoData.topic,
+        mediaType: 'video',
+        video_files: scene.videoUrl
+          ? [
+              {
+                link: scene.videoUrl,
+                quality: 'hd',
+                width: ratioWidth,
+                height: ratioHeight
+              }
+            ]
+          : []
+      }));
+      setSourcedVideos(restoredClips);
+    }
+    if (videoData.voiceoverUrl) {
+      setLastVoiceoverAudio(videoData.voiceoverUrl);
+    }
     setActiveTab('videos');
   };
 
   const appContext: VixoraAppContext = {
-    setActiveTab: (tab: any) => setActiveTab(tab),
+    setActiveTab: (tab: any) => handleSelectTab(tab),
     handleAutopilotVideoGeneration: (topic, ratio, duration, searchWeb) => {
       handleAutopilotVideoGeneration(
         topic,
@@ -2315,23 +2493,22 @@ Structure: Full Masterclass / In-depth Documentary Script.
     setGlobalMusicVolume,
     setGlobalExtractedMood,
     addCreatedAsset,
+    miniApps,
+    onSaveMiniApp: handleSaveMiniApp,
+    onDeleteMiniApp: handleDeleteMiniApp,
+    onOpenMiniApp: handleOpenMiniApp,
+    onOpenNgoziLesson: handleOpenNgoziLesson,
     userFullName: user?.fullName,
     currentScriptText: generatedScript || videoScriptInput,
     currentTopic: scriptTopic
   };
 
   const startLiveAssistant = async () => {
-    const activeApiKey = getEffectiveApiKey(user?.apiKey);
-    if (!activeApiKey) {
-      setAppError("Gemini API key required. Please configure your key in Profile settings.");
-      return;
-    }
-
     try {
       setIsConnecting(true);
       setAppError(null);
 
-      const stream = await navigator.mediaDevices.getUserMedia({ 
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
@@ -2341,294 +2518,201 @@ Structure: Full Masterclass / In-depth Documentary Script.
         }
       });
 
-      const navigateToTabDeclaration: FunctionDeclaration = {
-        name: 'navigateToTab',
-        parameters: {
-          type: Type.OBJECT,
-          description: 'Switch between different modules of the app.',
-          properties: {
-            tab: {
-              type: Type.STRING,
-              description: 'The name of the tab to open: studio, scripts, videos, voiceover, more, contact, profile.',
-              enum: ['studio', 'scripts', 'videos', 'voiceover', 'more', 'contact', 'profile']
-            }
-          },
-          required: ['tab']
-        }
-      };
-
-      const generateScriptDeclaration: FunctionDeclaration = {
-        name: 'generateScript',
-        parameters: {
-          type: Type.OBJECT,
-          description: 'Generates a professional YouTube script based on a topic.',
-          properties: {
-            topic: { type: Type.STRING, description: 'The topic for the video script.' }
-          },
-          required: ['topic']
-        }
-      };
-
-      const sourceVideoDeclaration: FunctionDeclaration = {
-        name: 'sourceVideo',
-        parameters: {
-          type: Type.OBJECT,
-          description: 'Finds stock video clips based on a provided script text.',
-          properties: {
-            script: { type: Type.STRING, description: 'The text script to find matching videos for.' }
-          },
-          required: ['script']
-        }
-      };
-
-      const createFullAutopilotVideoDeclaration: FunctionDeclaration = {
-        name: 'createFullAutopilotVideo',
-        parameters: {
-          type: Type.OBJECT,
-          description: 'Cooks the video automatically for a topic.',
-          properties: {
-            topic: { type: Type.STRING, description: 'The topic/theme for the video.' }
-          },
-          required: ['topic']
-        }
-      };
-
-      const configureAndCreateAutopilotVideoDeclaration: FunctionDeclaration = {
-        name: 'configureAndCreateAutopilotVideo',
-        parameters: {
-          type: Type.OBJECT,
-          description: 'Cooks the video automatically with explicit user preferences for aspect ratio, duration, and search web trends.',
-          properties: {
-            topic: { type: Type.STRING, description: 'The topic or theme for the video.' },
-            aspectRatio: { type: Type.STRING, description: 'The video frame shape: "vertical" (9:16 Shorts/Reels), "horizontal" (16:9 YouTube), or "square" (1:1).', enum: ['vertical', 'horizontal', 'square'] },
-            duration: { type: Type.STRING, description: 'The target video duration e.g. "15s", "30s", "60s", or "2min".' },
-            useWebSearchTrends: { type: Type.BOOLEAN, description: 'Whether to search live Google web trends for fresh facts before scripting.' }
-          },
-          required: ['topic']
-        }
-      };
-
-      const setVideoPreferencesDeclaration: FunctionDeclaration = {
-        name: 'setVideoPreferences',
-        parameters: {
-          type: Type.OBJECT,
-          description: 'Updates default video layout settings like aspect ratio and target duration.',
-          properties: {
-            aspectRatio: { type: Type.STRING, enum: ['vertical', 'horizontal', 'square'], description: 'Desired aspect ratio' },
-            duration: { type: Type.STRING, description: 'Desired video length e.g. "15s", "30s", "60s"' }
-          }
-        }
-      };
-
-      const learnUserCustomSkillDeclaration: FunctionDeclaration = {
-        name: 'learnUserCustomSkill',
-        parameters: {
-          type: Type.OBJECT,
-          description: 'Saves a new custom skill, workflow preference, or brand rule learned from the user into Vixora AI skill memory.',
-          properties: {
-            skillName: { type: Type.STRING, description: 'Name of the skill or rule learned, e.g. "Forex 9:16 30s Fast Pace"' },
-            skillDescription: { type: Type.STRING, description: 'Detailed explanation of what the user wants for this skill.' },
-            preferenceData: { type: Type.STRING, description: 'Additional JSON or key-value preferences.' },
-            category: { type: Type.STRING, enum: ['format', 'voice', 'style', 'custom'] }
-          },
-          required: ['skillName', 'skillDescription']
-        }
-      };
-
-      const searchWebTrendsDeclaration: FunctionDeclaration = {
-        name: 'searchWebTrends',
-        parameters: {
-          type: Type.OBJECT,
-          description: 'Searches live Google web trends for fresh breaking news or facts about a topic.',
-          properties: {
-            query: { type: Type.STRING, description: 'The search query or topic.' }
-          },
-          required: ['query']
-        }
-      };
-
-      const ai = new GoogleGenAI({ apiKey: activeApiKey });
       const inputCtx = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
       const outputCtx = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
-      
-      // Store in refs for complete lifecycle cleanup
+
       mediaStreamRef.current = stream;
       inputAudioCtxRef.current = inputCtx;
       outputAudioCtxRef.current = outputCtx;
+      nextStartTimeRef.current = 0;
 
       await inputCtx.resume();
       await outputCtx.resume();
 
-      const sessionPromise = ai.live.connect({
-        model: 'gemini-2.5-flash-native-audio-preview-12-2025',
-        callbacks: {
-          onopen: () => {
-            setIsLiveActive(true);
-            setIsConnecting(false);
-            setCallTimer(0);
-            if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
-            timerIntervalRef.current = window.setInterval(() => setCallTimer(t => t + 1), 1000);
-            
-            // Automatically prompt Vixora AI to initiate the call and speak first!
-            sessionPromise.then(session => {
-              session.sendClientContent({
-                turns: [
-                  {
-                    role: 'user',
-                    parts: [
-                      { text: `[System Event: The live voice call has connected! YOU MUST SPEAK FIRST RIGHT NOW TO INITIATE THE CALL! Greet ${user?.fullName || 'Creator'} with maximum enthusiasm in your signature energetic Nigerian Vixora persona, e.g. "How far my creator! Vixora live on line with you! Wetin we dey cook today?", and ask them what video topic or idea they want to create today!]` }
-                    ]
-                  }
-                ],
-                turnComplete: true
-              });
-            }).catch(console.error);
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${wsProto}//${window.location.host}/ws/live`);
 
-            const mediaSource = inputCtx.createMediaStreamSource(stream);
-            const scriptProcessor = inputCtx.createScriptProcessor(2048, 1, 1);
-            scriptProcessorRef.current = scriptProcessor;
-
-            scriptProcessor.onaudioprocess = (e) => {
-              const inputData = e.inputBuffer.getChannelData(0);
-
-              // Calculate real-time RMS volume for AI hearing visualizer
-              let sum = 0;
-              for (let i = 0; i < inputData.length; i++) {
-                sum += inputData[i] * inputData[i];
-              }
-              const rms = Math.sqrt(sum / inputData.length);
-              const normalizedLevel = Math.min(100, Math.round(rms * 350));
-              setMicVolumeLevel(normalizedLevel);
-
-              const pcmBlob = createGenAIBlob(inputData);
-              sessionPromise.then(session => session.sendRealtimeInput({ media: pcmBlob })).catch(() => {});
-            };
-            mediaSource.connect(scriptProcessor);
-            scriptProcessor.connect(inputCtx.destination);
-          },
-          onmessage: async (message: LiveServerMessage) => {
-            if (message.serverContent?.outputTranscription) {
-              setLiveTranscription(prev => (prev + ' ' + message.serverContent!.outputTranscription!.text).slice(-150));
+      liveSessionRef.current = {
+        close: () => {
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'stop' }));
             }
-
-            if (message.toolCall) {
-              for (const fc of message.toolCall.functionCalls) {
-                let result = "ok";
-                if (fc.name === 'navigateToTab') {
-                  const tab = (fc.args as any).tab;
-                  setActiveTab(tab);
-                  result = `Navigated to ${tab} tab successfully.`;
-                } else if (fc.name === 'generateScript') {
-                  const topic = (fc.args as any).topic;
-                  setScriptTopic(topic);
-                  setActiveTab('scripts');
-                  handleGenerateScript(topic);
-                  result = `Started script generation for ${topic}.`;
-                } else if (fc.name === 'sourceVideo') {
-                  const scriptText = (fc.args as any).script;
-                  setVideoScriptInput(scriptText);
-                  setVideoMode('ai_packaged');
-                  setActiveTab('videos');
-                  handleSourceVideos(scriptText);
-                  result = `Started sourcing videos for your script. Check the Creator tab.`;
-                } else if (fc.name === 'createFullAutopilotVideo') {
-                  const topic = (fc.args as any).topic;
-                  handleAutopilotVideoGeneration(topic);
-                  result = `I am now running the autopilot engine for "${topic}". Watch the live 3D creation percentage progress on screen!`;
-                } else if (fc.name === 'configureAndCreateAutopilotVideo') {
-                  const { topic, aspectRatio, duration, useWebSearchTrends } = fc.args as any;
-                  handleAutopilotVideoGeneration(
-                    topic,
-                    aspectRatio || 'vertical',
-                    duration || '30s',
-                    useWebSearchTrends !== undefined ? useWebSearchTrends : true
-                  );
-                  result = `Configured video creation: Aspect ratio ${aspectRatio || 'vertical'}, Duration ${duration || '30s'}, Web search trends: ${useWebSearchTrends ? 'Enabled' : 'Disabled'}. I am now generating your video with live percentage progress tracking!`;
-                } else if (fc.name === 'setVideoPreferences') {
-                  const { aspectRatio, duration } = fc.args as any;
-                  if (aspectRatio) setVideoRatio(aspectRatio);
-                  if (duration) setTargetVideoDuration(duration);
-                  result = `Updated video preferences: Ratio = ${aspectRatio || videoRatio}, Duration = ${duration || targetVideoDuration}.`;
-                } else if (fc.name === 'learnUserCustomSkill') {
-                  const { skillName, skillDescription, preferenceData, category } = fc.args as any;
-                  saveCustomLearnedSkill(skillName, skillDescription, preferenceData, category);
-                  result = `Successfully learned and stored new custom skill "${skillName}" into my permanent skill memory! I will apply this rule for future video creations.`;
-                } else if (fc.name === 'searchWebTrends') {
-                  const query = (fc.args as any).query;
-                  try {
-                    const resText = await handleGenerateScript(query, true);
-                    result = `Search trends for "${query}": ${resText?.slice(0, 300) || 'Found latest trends.'}`;
-                  } catch {
-                    result = `Searched trends for ${query}.`;
-                  }
-                }
-
-                sessionPromise.then(s => s.sendToolResponse({
-                  functionResponses: [{ id: fc.id, name: fc.name, response: { output: result } }]
-                })).catch(console.error);
-              }
-            }
-
-            const base64Audio = message.serverContent?.modelTurn?.parts[0]?.inlineData?.data;
-            if (base64Audio) {
-              nextStartTimeRef.current = Math.max(nextStartTimeRef.current, outputCtx.currentTime);
-              const buffer = await decodeAudioData(decode(base64Audio), outputCtx, 24000, 1);
-              const source = outputCtx.createBufferSource();
-              source.buffer = buffer;
-              source.connect(outputCtx.destination);
-              source.start(nextStartTimeRef.current);
-              nextStartTimeRef.current += buffer.duration;
-              audioSourcesRef.current.add(source);
-              source.onended = () => audioSourcesRef.current.delete(source);
-            }
-          },
-          onclose: () => stopLiveAssistant(),
-          onerror: (e) => {
-            console.error("Live assistant error:", e);
-            const errStr = String((e as any)?.message || (e as any)?.error?.message || e || '');
-            if (errStr.toLowerCase().includes('leaked') || errStr.toLowerCase().includes('api key')) {
-              setAppError("API key error or key reported as invalid. Please enter your Gemini API key in Profile settings.");
-            } else {
-              setAppError("Live voice connection dropped. Please tap again to start call.");
-            }
-            stopLiveAssistant();
-          },
-        },
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } },
-          tools: [{ functionDeclarations: [
-            navigateToTabDeclaration,
-            generateScriptDeclaration,
-            sourceVideoDeclaration,
-            createFullAutopilotVideoDeclaration,
-            configureAndCreateAutopilotVideoDeclaration,
-            setVideoPreferencesDeclaration,
-            learnUserCustomSkillDeclaration,
-            searchWebTrendsDeclaration
-          ] }],
-          systemInstruction: `You are 'Vixora' (Visora AI), the highly energetic, vibrant, warm, and brilliant Nigerian AI Creator Assistant & Video Producer! Address the user warmly by name (${user?.fullName || 'Creator'}). Your voice and vibe are 100% highly energetic, lively, witty, supportive, creative, and enthusiastic with authentic, warm Nigerian energy (e.g., "No wahala at all!", "Oya let's cook this viral masterpiece!", "I hear you crystal clear!"). Speak dynamically with high energy. No asterisks (*).
-
-          CRITICAL CALL INITIATION RULE:
-          When the user connects or calls you on this live session, YOU MUST START THE CONVERSATION FIRST! Do NOT wait silently for the user to talk. Speak immediately upon connection, greeting ${user?.fullName || 'Creator'} with your signature energetic Nigerian Vixora persona, welcoming them to the call, and asking what video topic or content idea you two are making today!
-
-          CRITICAL INTERACTIVE VIDEO CREATION FLOW:
-          1. When the user asks you to make, create, generate, or cook a video:
-             - Ask them how they want the video configured:
-               a) Topic / Theme
-               b) Aspect Ratio (9:16 Vertical for Shorts/Reels or 16:9 Horizontal for YouTube)
-               c) Duration (15s, 30s, 60s, or 2min)
-             - Once they specify (or ask you to choose), call 'configureAndCreateAutopilotVideo'.
-          2. When the user teaches you a preference, rule, or custom workflow (e.g. "always use vertical 9:16 and 30s duration for my finance videos" or "my channel style is fast-paced"), call 'learnUserCustomSkill' to save it to your skill memory base!
-          3. Listen intently to every word the user says. Respond like a passionate, highly energetic Nigerian creative producer on a live call!`,
-          outputAudioTranscription: {},
+          } catch {}
+          try {
+            ws.close();
+          } catch {}
         }
-      });
+      };
 
-      liveSessionRef.current = await sessionPromise;
+      const startMicCapture = () => {
+        if (scriptProcessorRef.current) return;
+        const mediaSource = inputCtx.createMediaStreamSource(stream);
+        const scriptProcessor = inputCtx.createScriptProcessor(2048, 1, 1);
+        scriptProcessorRef.current = scriptProcessor;
+
+        scriptProcessor.onaudioprocess = (e) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const inputData = e.inputBuffer.getChannelData(0);
+
+          let sum = 0;
+          for (let i = 0; i < inputData.length; i++) {
+            sum += inputData[i] * inputData[i];
+          }
+          const rms = Math.sqrt(sum / inputData.length);
+          const normalizedLevel = Math.min(100, Math.round(rms * 350));
+          setMicVolumeLevel(normalizedLevel);
+
+          const pcmBlob = createGenAIBlob(inputData);
+          ws.send(JSON.stringify({ type: 'audio', data: pcmBlob.data }));
+        };
+
+        mediaSource.connect(scriptProcessor);
+        scriptProcessor.connect(inputCtx.destination);
+      };
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'start',
+            userFullName: user?.fullName || 'Creator',
+            voiceName: selectedVoice || 'Kore'
+          })
+        );
+      };
+
+      ws.onmessage = async (event) => {
+        let msg: any = null;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'ready') {
+          setIsLiveActive(true);
+          setIsConnecting(false);
+          setCallTimer(0);
+          if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+          timerIntervalRef.current = window.setInterval(() => setCallTimer(t => t + 1), 1000);
+          startMicCapture();
+          return;
+        }
+
+        if (msg.type === 'output_transcript' && msg.text) {
+          setLiveTranscription(prev => (prev + ' ' + msg.text).slice(-150));
+          return;
+        }
+
+        if (msg.type === 'interrupted') {
+          audioSourcesRef.current.forEach(source => {
+            try { source.stop(); } catch {}
+          });
+          audioSourcesRef.current.clear();
+          nextStartTimeRef.current = outputCtx.currentTime;
+          return;
+        }
+
+        if (msg.type === 'tool_call' && Array.isArray(msg.functionCalls)) {
+          const functionResponses: any[] = [];
+          for (const fc of msg.functionCalls) {
+            let result = 'ok';
+            if (fc.name === 'navigateToTab') {
+              const tab = (fc.args as any)?.tab;
+              if (tab) setActiveTab(tab);
+              result = `Navigated to ${tab} tab successfully.`;
+            } else if (fc.name === 'generateScript') {
+              const topic = (fc.args as any)?.topic;
+              setScriptTopic(topic);
+              setActiveTab('scripts');
+              handleGenerateScript(topic);
+              result = `Started script generation for ${topic}.`;
+            } else if (fc.name === 'sourceVideo') {
+              const scriptText = (fc.args as any)?.script;
+              setVideoScriptInput(scriptText);
+              setVideoMode('ai_packaged');
+              setActiveTab('videos');
+              handleSourceVideos(scriptText);
+              result = 'Started sourcing videos for your script. Check the Creator tab.';
+            } else if (fc.name === 'createFullAutopilotVideo') {
+              const topic = (fc.args as any)?.topic;
+              handleAutopilotVideoGeneration(topic);
+              result = `I am now running the autopilot engine for "${topic}". Watch the live 3D creation percentage progress on screen!`;
+            } else if (fc.name === 'configureAndCreateAutopilotVideo') {
+              const { topic, aspectRatio, duration, useWebSearchTrends } = (fc.args || {}) as any;
+              handleAutopilotVideoGeneration(
+                topic,
+                aspectRatio || 'vertical',
+                duration || '30s',
+                useWebSearchTrends !== undefined ? useWebSearchTrends : true
+              );
+              result = `Configured video creation: Aspect ratio ${aspectRatio || 'vertical'}, Duration ${duration || '30s'}, Web search trends: ${useWebSearchTrends ? 'Enabled' : 'Disabled'}.`;
+            } else if (fc.name === 'setVideoPreferences') {
+              const { aspectRatio, duration } = (fc.args || {}) as any;
+              if (aspectRatio) setVideoRatio(aspectRatio);
+              if (duration) setTargetVideoDuration(duration);
+              result = `Updated video preferences: Ratio = ${aspectRatio || videoRatio}, Duration = ${duration || targetVideoDuration}.`;
+            } else if (fc.name === 'learnUserCustomSkill') {
+              const { skillName, skillDescription, preferenceData, category } = (fc.args || {}) as any;
+              saveCustomLearnedSkill(skillName, skillDescription, preferenceData, category);
+              result = `Successfully learned and stored new custom skill "${skillName}" into permanent skill memory.`;
+            } else if (fc.name === 'searchWebTrends') {
+              const query = (fc.args as any)?.query;
+              try {
+                const resText = await handleGenerateScript(query, true);
+                result = `Search trends for "${query}": ${resText?.slice(0, 300) || 'Found latest trends.'}`;
+              } catch {
+                result = `Searched trends for ${query}.`;
+              }
+            }
+            functionResponses.push({ id: fc.id, name: fc.name, response: { output: result } });
+          }
+
+          if (ws.readyState === WebSocket.OPEN && functionResponses.length > 0) {
+            ws.send(JSON.stringify({ type: 'tool_response', functionResponses }));
+          }
+          return;
+        }
+
+        if (msg.type === 'audio' && msg.data) {
+          try {
+            nextStartTimeRef.current = Math.max(nextStartTimeRef.current, outputCtx.currentTime);
+            const buffer = await decodeAudioData(decode(msg.data), outputCtx, 24000, 1);
+            const source = outputCtx.createBufferSource();
+            source.buffer = buffer;
+            source.connect(outputCtx.destination);
+            source.start(nextStartTimeRef.current);
+            nextStartTimeRef.current += buffer.duration;
+            audioSourcesRef.current.add(source);
+            source.onended = () => audioSourcesRef.current.delete(source);
+          } catch {}
+          return;
+        }
+
+        if (msg.type === 'error') {
+          const errMsg = String(msg.message || 'Live voice connection encountered an error.');
+          console.warn('Live assistant notice:', errMsg);
+          setAppError(errMsg);
+          stopLiveAssistant();
+          return;
+        }
+
+        if (msg.type === 'closed') {
+          stopLiveAssistant();
+        }
+      };
+
+      ws.onerror = () => {
+        setAppError('Live voice WebSocket connection dropped. Please tap again to start call.');
+        stopLiveAssistant();
+      };
+
+      ws.onclose = () => {
+        stopLiveAssistant();
+      };
     } catch (err: any) {
-      console.error("Failed to start live assistant:", err);
-      setAppError(err?.message || "Microphone access denied or connection failed.");
+      console.warn('Failed to start live assistant:', err);
+      setAppError(err?.message || 'Microphone access denied or connection failed.');
       setIsConnecting(false);
     }
   };
@@ -2913,8 +2997,10 @@ Structure: Full Masterclass / In-depth Documentary Script.
     </div>
   );
 
+  const isRunningActiveMiniApp = activeTab === 'mini-apps' && Boolean(selectedMiniAppId);
+
   return (
-    <div className={`w-full ${activeTab === 'chat' && isChatDevPreviewOpen ? 'max-w-[1760px]' : (activeTab === 'chat' || activeTab === 'flyer-ad' || activeTab === 'developer') ? 'max-w-6xl' : 'max-w-2xl'} mx-auto min-h-screen relative flex flex-col justify-start px-2 sm:px-4 py-3 sm:py-6 transition-colors duration-300 overflow-x-hidden box-border ${themeMode === 'light' ? 'bg-slate-100 text-slate-900' : 'bg-slate-950 text-white'}`}>
+    <div className={`w-full ${isRunningActiveMiniApp ? 'max-w-none px-0 py-0' : activeTab === 'chat' && isChatDevPreviewOpen ? 'max-w-[1760px] px-2 sm:px-4 py-3 sm:py-6' : (activeTab === 'chat' || activeTab === 'flyer-ad' || activeTab === 'developer' || activeTab === 'ngozi-lab' || activeTab === 'mini-apps') ? 'max-w-7xl px-2 sm:px-4 py-3 sm:py-6' : 'max-w-2xl px-2 sm:px-4 py-3 sm:py-6'} mx-auto min-h-screen relative flex flex-col justify-start transition-colors duration-300 overflow-x-hidden box-border ${themeMode === 'light' ? 'bg-slate-100 text-slate-900' : 'bg-slate-950 text-white'}`}>
       
       {showAbout && (
         <div className="fixed inset-0 z-[300] bg-slate-950/90 backdrop-blur-md flex flex-col items-center justify-center p-4 animate-rise">
@@ -3016,6 +3102,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
         onOpenGlobalApi={() => setShowGlobalApiModal(true)}
         onOpenExportModal={() => setShowNativeExportModal(true)}
         isLiveActive={isLiveActive}
+        fullBleed={isRunningActiveMiniApp}
       />
 
       {/* PROJECTS DRAWER MODAL */}
@@ -3066,7 +3153,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
         </div>
       )}
 
-      <main className="w-full">
+      <main className={`w-full ${isRunningActiveMiniApp ? 'flex-1 flex flex-col min-h-0' : ''}`}>
         {appError && (
           <div className="mb-4 p-3 bg-red-600/20 border border-red-500/40 rounded-xl text-red-200 text-[10px] font-bold flex justify-between items-center">
             <span>{appError}</span>
@@ -5253,7 +5340,7 @@ Structure: Full Masterclass / In-depth Documentary Script.
 
         {/* CLAUDE & CHATGPT-STYLE AI CHAT TAB WORKSPACE */}
         {activeTab === 'chat' && (
-          <div className="animate-rise w-full h-[calc(100dvh-100px)] min-h-[560px] pb-2">
+          <div className="w-full h-[calc(100dvh-100px)] min-h-[560px] pb-2">
             <VixoraTextChatPanel
               isOpen={true}
               isFullTab={true}
@@ -5273,6 +5360,32 @@ Structure: Full Masterclass / In-depth Documentary Script.
             <FlyerToVideoStudio
               themeMode={themeMode}
               apiKey={user?.apiKey && !user.apiKey.includes('AIzaSyCBO1PRv5h9aQAB3rWb') ? user.apiKey : process.env.GEMINI_API_KEY || process.env.API_KEY || ''}
+            />
+          </div>
+        )}
+
+        {/* IN-APP MINI APPS STUDIO & LAUNCHER WORKSPACE */}
+        {activeTab === 'mini-apps' && (
+          <div className={selectedMiniAppId ? 'w-full flex-1 flex flex-col min-h-0' : 'animate-rise w-full pb-6'}>
+            <MiniAppsStudio
+              miniApps={miniApps}
+              selectedMiniAppId={selectedMiniAppId}
+              onSelectMiniApp={setSelectedMiniAppId}
+              onSaveMiniApp={handleSaveMiniApp}
+              onDeleteMiniApp={handleDeleteMiniApp}
+              onOpenChatBuilder={() => handleSelectTab('chat')}
+              themeMode={themeMode}
+            />
+          </div>
+        )}
+
+        {/* TEACHER NGOZI VIDEO LAB WORKSPACE */}
+        {activeTab === 'ngozi-lab' && (
+          <div className="animate-rise w-full pb-6">
+            <TeacherNgoziVideoLab
+              themeMode={themeMode}
+              pendingAgentLesson={pendingNgoziLesson}
+              onConsumePendingLesson={() => setPendingNgoziLesson(null)}
             />
           </div>
         )}

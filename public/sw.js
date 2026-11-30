@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vixora-pwa-v4';
+const CACHE_NAME = 'vixora-pwa-v5';
 const ASSETS = [
   '/',
   '/manifest.json',
@@ -29,11 +29,18 @@ self.addEventListener('fetch', (event) => {
   
   const url = new URL(event.request.url);
   if (
+    url.searchParams.has('vixoraPreview') ||
     url.pathname.startsWith('/api') ||
     url.pathname.startsWith('/@') ||
     url.pathname.startsWith('/node_modules') ||
+    url.pathname.startsWith('/components') ||
+    url.pathname.startsWith('/services') ||
+    url.pathname.startsWith('/src') ||
     url.pathname.endsWith('.tsx') ||
     url.pathname.endsWith('.ts') ||
+    url.hostname === 'localhost' ||
+    url.hostname === '127.0.0.1' ||
+    url.hostname.includes('ais-dev-') ||
     url.hostname.includes('googleapis') ||
     url.hostname.includes('firestore')
   ) {

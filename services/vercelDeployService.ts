@@ -348,18 +348,21 @@ export async function deployWebsiteOrAppToVercel(params: {
     params.projectName || params.githubRepoName || slugFromPrompt || `vixora-web-${Date.now().toString().slice(-4)}`
   );
 
-  const architectPrompt = `You are an elite Principal Product Designer and Full-Stack Web Architect.
+  const architectPrompt = `You are an elite Full-Stack Software Architect, Game Developer, and AI Media Producer.
 Build a complete, responsive, production-ready ${params.appType || 'website / web application'} ready to deploy immediately on Vercel for the user's request:
 "${params.prompt}"
 
 REQUIREMENTS:
-1. Produce clean, well-structured static/client web files ready for instant Vercel production hosting (index.html, styles.css, app.js, vercel.json if helpful, README.md). Use relative paths (./styles.css, ./app.js) so every asset loads cleanly on Vercel.
-2. Also produce a "previewHtml" field containing a self-contained single-file HTML document (inline CSS & JS or Tailwind CDN) that renders the exact interactive app inside a sandboxed preview iframe.
-3. Design must look world-class (Stripe / Linear / Apple quality): clean typography, responsive mobile & desktop layout, rich interactive controls, realistic copy, zero placeholder TODOs.
-4. Return ONLY valid JSON:
+1. Produce clean, complete, bug-free static/client web files ready for instant Vercel production hosting (index.html, styles.css, app.js, vercel.json if helpful, README.md with Architecture/API/Setup notes). Use relative paths (./styles.css, ./app.js) so every asset loads cleanly on Vercel. Zero // TODO or placeholder snippets.
+2. Visual Assets Integration:
+   - Automatically use dynamic Pexels API photography/video (via /api/media/pexels or curated high-res images.pexels.com URLs) for realistic domain imagery.
+   - Use Pollinations.ai URLs (https://image.pollinations.ai/prompt/{encoded_description}?nologo=true) for custom hero illustrations, game art, and bespoke logos so every visual renders immediately without broken links.
+3. Also produce a "previewHtml" field containing a self-contained single-file HTML document (inline CSS & JS or Tailwind CDN) that renders the exact interactive app/game inside a sandboxed preview iframe.
+4. Design must look world-class (Stripe / Linear / Apple quality): clean typography, responsive mobile & desktop layout, rich interactive controls, realistic copy.
+5. Return ONLY valid JSON:
 {
   "appTitle": "Short Project Title",
-  "summary": "2-sentence overview of architecture and features built",
+  "summary": "Structured overview covering System Architecture & Features, API & Asset Integrations, and Setup notes",
   "commitMessage": "feat: ...",
   "files": [
     { "path": "index.html", "content": "..." },

@@ -1,4 +1,28 @@
 import { Type } from "@google/genai";
+import {
+  NGOZI_BRAND_NAME,
+  NGOZI_TEACHER_VOICES,
+  NgoziAnimationTheme,
+  NgoziLessonLine,
+  generateLessonScriptWithGemini,
+  splitScriptWithGemini,
+  synthesizeNgoziLineVoice,
+  validateLessonAccuracy
+} from './teacherNgoziService';
+
+export interface VixoraMiniAppItem {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  category: 'productivity' | 'creator' | 'finance' | 'utility' | 'game' | 'analytics';
+  icon: string;
+  html: string;
+  summary: string;
+  prompt: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface CodingProgressData {
   step: number;
@@ -7,13 +31,16 @@ export interface CodingProgressData {
   detail: string;
   percent: number;
   isComplete: boolean;
-  mode?: 'build' | 'modify' | 'self-heal' | 'repo' | 'vercel';
+  mode?: 'build' | 'modify' | 'self-heal' | 'repo' | 'vercel' | 'mini-app';
 }
 
 export interface CodingResultData {
-  kind: 'build' | 'modify' | 'self-heal' | 'repos' | 'sync' | 'vercel';
+  kind: 'build' | 'modify' | 'self-heal' | 'repos' | 'sync' | 'vercel' | 'mini-app';
   title: string;
   summary: string;
+  miniAppId?: string;
+  miniAppCategory?: string;
+  miniApps?: VixoraMiniAppItem[];
   fullName?: string;
   repoUrl?: string;
   branch?: string;
@@ -72,11 +99,25 @@ export interface VixoraAppContext {
   setCaptionTemplate?: (tpl: string) => void;
   handleDirectVideo?: (style?: any) => Promise<void>;
   addCreatedAsset?: (asset: { id: string; title: string; imageUrl: string; date: string; type: 'flyer' | 'video' }) => void;
+  abortSignal?: AbortSignal;
+  miniApps?: VixoraMiniAppItem[];
+  onSaveMiniApp?: (app: VixoraMiniAppItem) => void;
+  onDeleteMiniApp?: (id: string) => void;
+  onOpenMiniApp?: (appId: string) => void;
+  onOpenNgoziLesson?: (lesson: {
+    title: string;
+    rawScript?: string;
+    animationTheme?: NgoziAnimationTheme;
+    lines: NgoziLessonLine[];
+    voiceName?: string;
+    createdAt: string;
+  }) => void;
   createAutomatedVideoWithAgent?: (options: {
     topic: string;
     aspectRatio?: 'vertical' | 'horizontal' | 'square';
     duration?: string;
     useWebSearchTrends?: boolean;
+    signal?: AbortSignal;
     onProgress?: (progress: {
       step: number;
       totalSteps: number;
@@ -90,6 +131,8 @@ export interface VixoraAppContext {
     topic: string;
     scriptText: string;
     videoUrl: string;
+    downloadUrl?: string;
+    isCompiledPackage?: boolean;
     previewImageUrl?: string;
     aspectRatio: 'vertical' | 'horizontal' | 'square';
     duration: string;
@@ -292,7 +335,8 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
           topic,
           aspectRatio: ratio,
           duration,
-          useWebSearchTrends: searchWeb
+          useWebSearchTrends: searchWeb,
+          signal: ctx.abortSignal
         });
         return {
           success: true,
@@ -314,13 +358,13 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
   },
   {
     name: 'navigateToTab',
-    description: 'Switches or navigates to a specific screen/tab inside Vixora AI Studio app (e.g. profile, settings, api keys, studio, autopilot, videos, scripts, voiceover, coach, tools, developer, contact).',
+    description: 'Switches or navigates to a specific screen/tab inside Vixora AI Studio app (e.g. mini-apps, profile, settings, api keys, studio, autopilot, videos, scripts, voiceover, coach, tools, developer, contact).',
     parameters: {
       type: Type.OBJECT,
       properties: {
         tab: { 
           type: Type.STRING, 
-          description: 'The target tab name to open e.g. "profile", "studio", "autopilot", "videos", "scripts", "voiceover", "coach", "tools", "developer", "contact", "settings".' 
+          description: 'The target tab name to open e.g. "mini-apps", "profile", "studio", "autopilot", "videos", "scripts", "voiceover", "coach", "tools", "developer", "contact", "settings".' 
         }
       },
       required: ['tab']
@@ -354,6 +398,17 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
         'coach': 'scripts',
         'sister': 'scripts',
         'chat': 'chat',
+        'mini-apps': 'mini-apps',
+        'mini apps': 'mini-apps',
+        'miniapp': 'mini-apps',
+        'miniapps': 'mini-apps',
+        'apps': 'mini-apps',
+        'ngozi-lab': 'ngozi-lab',
+        'teacher ngozi': 'ngozi-lab',
+        'teacher ngozi video lab': 'ngozi-lab',
+        'ngozi': 'ngozi-lab',
+        'phonics': 'ngozi-lab',
+        'little learners': 'ngozi-lab',
         'tools': 'tools',
         'developer': 'developer',
         'contact': 'contact'
@@ -721,7 +776,7 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
   },
   {
     name: 'buildWebsiteOrAppOnGitHub',
-    description: 'Autonomously designs, codes, builds, and commits a complete responsive website or web application into a new or existing GitHub repository, with live interactive preview in chat.',
+    description: 'ONLY use when the user explicitly wants to create or push a project to a GitHub repository. For creating mini apps, tools, or custom features inside Vixora Studio without GitHub, always use createInAppMiniApp instead.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -827,23 +882,29 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
   },
   {
     name: 'modifyGitHubRepository',
-    description: 'Reads an existing GitHub repository (including Vixora repos or any user project), applies AI code modifications/bug fixes/new features, and commits the updated files directly to GitHub.',
+    description: 'Reads an existing GitHub repository (defaults to Vixora Studio own repo "Bethelincovibetv/Visora1.2" if the user asks to update Vixora/this app), applies AI code modifications/bug fixes/new features, and commits the updated files directly to GitHub.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        fullName: { type: Type.STRING, description: 'Target GitHub repository in "owner/repo" format.' },
+        fullName: { type: Type.STRING, description: 'Target GitHub repository in "owner/repo" format (defaults to "Bethelincovibetv/Visora1.2" for Vixora/this app).' },
         instruction: { type: Type.STRING, description: 'Exact changes, features, or fixes to implement in the repository.' },
         branch: { type: Type.STRING, description: 'Optional branch name (defaults to repo default branch).' },
         targetFilePaths: { type: Type.STRING, description: 'Optional comma-separated relative file paths to focus on.' }
       },
-      required: ['fullName', 'instruction']
+      required: ['instruction']
     },
     execute: async (args, ctx) => {
+      const rawRepo = String(args.fullName || '').trim();
+      const targetRepo =
+        !rawRepo || ['self', 'vixora', 'visora', 'app', 'this app', 'default'].includes(rawRepo.toLowerCase())
+          ? 'Bethelincovibetv/Visora1.2'
+          : rawRepo;
+
       ctx.onCodingProgress?.({
         step: 1,
         totalSteps: 4,
         stepName: 'Fetching Repository Codebase',
-        detail: `Reading file tree and source files from ${args.fullName}...`,
+        detail: `Reading file tree and source files from ${targetRepo}...`,
         percent: 28,
         isComplete: false,
         mode: 'modify'
@@ -854,7 +915,7 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
           step: 3,
           totalSteps: 4,
           stepName: 'Generating Code Modifications & Commit',
-          detail: `Applying requested updates to ${args.fullName}...`,
+          detail: `Applying requested updates to ${targetRepo}...`,
           percent: 72,
           isComplete: false,
           mode: 'modify'
@@ -870,7 +931,7 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            fullName: args.fullName,
+            fullName: targetRepo,
             instruction: args.instruction,
             branch: args.branch,
             targetFilePaths
@@ -950,11 +1011,13 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
           isComplete: false,
           mode: 'self-heal'
         });
+        const targetRepo =
+          String(args.pushToGitHubRepo || '').trim() || 'Bethelincovibetv/Visora1.2';
         const syncRes = await fetch('/api/github/sync-vixora', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            fullName: args.pushToGitHubRepo,
+            fullName: targetRepo,
             commitMessage: args.issueDescription || 'chore: sync Vixora AI Studio codebase'
           })
         });
@@ -1436,6 +1499,344 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
           message: err?.message || 'Unexpected error during Vercel deployment.'
         };
       }
+    }
+  },
+  {
+    name: 'createInAppMiniApp',
+    description: 'Designs, builds, and installs an interactive Mini App or custom feature-tool directly INSIDE Vixora Studio (NOT on GitHub or Vercel). Users can immediately run, use, edit, and revisit it in the Mini Apps Studio inside Vixora.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        prompt: {
+          type: Type.STRING,
+          description: 'Detailed description of the mini app, tool, tracker, calculator, game, or feature to build or update inside Vixora.'
+        },
+        name: {
+          type: Type.STRING,
+          description: 'Short clear name for the mini app (2-5 words).'
+        },
+        category: {
+          type: Type.STRING,
+          enum: ['productivity', 'creator', 'finance', 'utility', 'game', 'analytics'],
+          description: 'Category for organizing the mini app inside Vixora.'
+        },
+        existingAppId: {
+          type: Type.STRING,
+          description: 'Optional ID or exact name of an existing in-app mini app to upgrade/modify instead of creating a duplicate.'
+        }
+      },
+      required: ['prompt']
+    },
+    execute: async (args, ctx) => {
+      const targetName = String(args.name || '').trim();
+      let matchedExistingId = typeof args.existingAppId === 'string' ? args.existingAppId.trim() : '';
+      let matchedExistingHtml: string | undefined;
+
+      if (!matchedExistingId && ctx.miniApps && ctx.miniApps.length > 0 && targetName) {
+        const foundByName = ctx.miniApps.find(
+          (a) => a.name.toLowerCase() === targetName.toLowerCase() || a.id === targetName
+        );
+        if (foundByName) {
+          matchedExistingId = foundByName.id;
+          matchedExistingHtml = foundByName.html;
+        }
+      } else if (matchedExistingId && ctx.miniApps) {
+        const foundById = ctx.miniApps.find(
+          (a) => a.id === matchedExistingId || a.name.toLowerCase() === matchedExistingId.toLowerCase()
+        );
+        if (foundById) {
+          matchedExistingId = foundById.id;
+          matchedExistingHtml = foundById.html;
+        }
+      }
+
+      ctx.onCodingProgress?.({
+        step: 1,
+        totalSteps: 4,
+        stepName: matchedExistingId ? 'Loading Existing Mini App' : 'Designing In-App Mini App',
+        detail: `Architecting "${targetName || 'your custom feature'}" inside Vixora Studio (no GitHub repo)...`,
+        percent: 24,
+        isComplete: false,
+        mode: 'mini-app'
+      });
+
+      const timer = setTimeout(() => {
+        if (ctx.abortSignal?.aborted) return;
+        ctx.onCodingProgress?.({
+          step: 3,
+          totalSteps: 4,
+          stepName: 'Building Interactive UI & Persistent State',
+          detail: 'Writing complete interactive HTML, CSS, JavaScript & installing into your Mini Apps Studio...',
+          percent: 72,
+          isComplete: false,
+          mode: 'mini-app'
+        });
+      }, 1500);
+
+      try {
+        const res = await fetch('/api/mini-apps/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: ctx.abortSignal,
+          body: JSON.stringify({
+            prompt: args.prompt,
+            name: targetName || undefined,
+            category: args.category,
+            existingAppId: matchedExistingId || undefined,
+            existingHtml: matchedExistingHtml
+          })
+        });
+        clearTimeout(timer);
+        const data = await res.json();
+        if (!res.ok || !data.ok || !data.app) {
+          return {
+            success: false,
+            executedActionName: 'createInAppMiniApp',
+            message: data?.error || 'Failed to build in-app mini app.'
+          };
+        }
+
+        const app: VixoraMiniAppItem = data.app;
+        ctx.onSaveMiniApp?.(app);
+
+        ctx.onCodingProgress?.({
+          step: 4,
+          totalSteps: 4,
+          stepName: 'Mini App Installed in Vixora',
+          detail: `"${app.name}" is saved inside Mini Apps Studio and ready to launch!`,
+          percent: 100,
+          isComplete: true,
+          mode: 'mini-app'
+        });
+
+        const codingResult: CodingResultData = {
+          kind: 'mini-app',
+          miniAppId: app.id,
+          miniAppCategory: app.category,
+          title: app.name,
+          summary: `${app.description} — ${app.summary}`,
+          previewHtml: app.html,
+          files: [{ path: `${app.slug || 'mini-app'}.html`, content: app.html, reason: 'Self-contained Vixora Mini App' }]
+        };
+
+        return {
+          success: true,
+          executedActionName: 'createInAppMiniApp',
+          message: `Built and installed Mini App "${app.name}" inside Vixora Studio (no GitHub used). Users can open and use it anytime from Mini Apps!`,
+          data: { codingResult, miniApp: app }
+        };
+      } catch (err: any) {
+        clearTimeout(timer);
+        if (err?.name === 'AbortError' || ctx.abortSignal?.aborted) {
+          return {
+            success: false,
+            executedActionName: 'createInAppMiniApp',
+            message: 'Mini app generation stopped by user.'
+          };
+        }
+        return {
+          success: false,
+          executedActionName: 'createInAppMiniApp',
+          message: err?.message || 'Unexpected error creating mini app.'
+        };
+      }
+    }
+  },
+  {
+    name: 'manageInAppMiniApps',
+    description: 'Lists, opens, or deletes custom Mini Apps installed inside Vixora Studio.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          enum: ['list', 'open', 'delete'],
+          description: 'Whether to list all installed mini apps, open one in Mini Apps Studio, or delete one.'
+        },
+        appIdOrName: {
+          type: Type.STRING,
+          description: 'Mini app ID or name when action is "open" or "delete".'
+        }
+      },
+      required: ['action']
+    },
+    execute: async (args, ctx) => {
+      const action = String(args.action || 'list').toLowerCase();
+      let apps = ctx.miniApps || [];
+      try {
+        const res = await fetch('/api/mini-apps');
+        const data = await res.json();
+        if (res.ok && data.ok && Array.isArray(data.apps) && data.apps.length > 0) {
+          apps = data.apps;
+        }
+      } catch {}
+
+      if (action === 'open') {
+        const target = String(args.appIdOrName || '').trim().toLowerCase();
+        const found = target
+          ? apps.find(a => a.id.toLowerCase() === target || a.name.toLowerCase().includes(target) || a.slug.toLowerCase() === target)
+          : apps[0];
+        if (!found) {
+          ctx.setActiveTab('mini-apps');
+          return {
+            success: true,
+            executedActionName: 'manageInAppMiniApps',
+            message: 'Opened Mini Apps Studio.'
+          };
+        }
+        if (ctx.onOpenMiniApp) {
+          ctx.onOpenMiniApp(found.id);
+        } else {
+          ctx.setActiveTab('mini-apps');
+        }
+        return {
+          success: true,
+          executedActionName: 'manageInAppMiniApps',
+          message: `Opened Mini App "${found.name}" inside Vixora Studio.`
+        };
+      }
+
+      if (action === 'delete') {
+        const target = String(args.appIdOrName || '').trim().toLowerCase();
+        const found = apps.find(a => a.id.toLowerCase() === target || a.name.toLowerCase().includes(target));
+        if (!found) {
+          return {
+            success: false,
+            executedActionName: 'manageInAppMiniApps',
+            message: `Could not find a mini app matching "${args.appIdOrName}".`
+          };
+        }
+        await fetch(`/api/mini-apps/${encodeURIComponent(found.id)}`, { method: 'DELETE' }).catch(() => {});
+        ctx.onDeleteMiniApp?.(found.id);
+        return {
+          success: true,
+          executedActionName: 'manageInAppMiniApps',
+          message: `Deleted Mini App "${found.name}" from Vixora Studio.`
+        };
+      }
+
+      return {
+        success: true,
+        executedActionName: 'manageInAppMiniApps',
+        message: apps.length === 0
+          ? 'No in-app mini apps installed yet. Ask me to build any mini app or custom tool inside Vixora!'
+          : `You have ${apps.length} mini app(s) inside Vixora Studio: ${apps.map(a => a.name).join(', ')}.`,
+        data: { miniApps: apps }
+      };
+    }
+  },
+  {
+    name: 'createTeacherNgoziLessonVideo',
+    description:
+      "Creates an animated 3D children's educational/phonics lesson video for \"Teacher Ngozi's Little Learners\" (ages 4-7) inside Teacher Ngozi Video Lab. Can write a full lesson script autonomously from just a topic (or no script at all), picks a matching 3D topic animation world & per-scene motion presets, checks spelling & pure phonics sounds (/h/, no extra \"buh\" vowels), enforces 3-second silent pauses after questions, synthesizes per-line Gemini TTS audio clips to measure real durations, and opens Teacher Ngozi Video Lab ready for live preview & verified MP4/WebM export.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topicOrScript: {
+          type: Type.STRING,
+          description: 'Full lesson script OR just a short topic (e.g. "Counting 1 to 5", "Planets in space", "Letter H and /h/", or "Surprise kids lesson"). If no script is supplied, AI writes the full script and chooses topic animations.'
+        },
+        title: {
+          type: Type.STRING,
+          description: 'Short lesson title e.g. "Letter H Phonics Adventure".'
+        },
+        voiceName: {
+          type: Type.STRING,
+          description: 'Warm female teacher voice name (default "Kore"; also supports "Aoede" or "Zephyr").'
+        },
+        synthesizeVoices: {
+          type: Type.BOOLEAN,
+          description: 'Whether to immediately synthesize Gemini TTS clips and measure real durations (default true).'
+        }
+      },
+      required: ['topicOrScript']
+    },
+    execute: async (args, ctx) => {
+      const rawInput = String(args.topicOrScript || '').trim();
+      const voiceName = String(args.voiceName || 'Kore').trim() || 'Kore';
+      const voicePreset =
+        NGOZI_TEACHER_VOICES.find(v => v.voiceName.toLowerCase() === voiceName.toLowerCase()) ||
+        NGOZI_TEACHER_VOICES[0];
+
+      // Determine whether the user provided a multi-line script or just a topic / empty prompt
+      const isFullScript = rawInput.includes('\n') && rawInput.split(/\n+/).filter(Boolean).length >= 3;
+      let title = String(args.title || '').trim();
+      let finalScript = rawInput;
+      let animationTheme: NgoziAnimationTheme | undefined;
+      let lines: NgoziLessonLine[];
+
+      if (!isFullScript) {
+        const generated = await generateLessonScriptWithGemini(rawInput || title);
+        title = title || generated.title;
+        finalScript = generated.rawScript;
+        animationTheme = generated.animationTheme;
+        lines = generated.lines;
+      } else {
+        title = title || rawInput.split('\n')[0].slice(0, 60) || "Teacher Ngozi's Lesson";
+        lines = await splitScriptWithGemini(rawInput, title);
+        animationTheme = lines[0]?.animationTheme;
+      }
+
+      if (ctx.abortSignal?.aborted) {
+        return {
+          success: false,
+          executedActionName: 'createTeacherNgoziLessonVideo',
+          message: 'Stopped Teacher Ngozi lesson build.'
+        };
+      }
+
+      let voicedCount = 0;
+      let ttsFailureMsg = '';
+      if (args.synthesizeVoices !== false) {
+        for (let i = 0; i < lines.length; i++) {
+          if (ctx.abortSignal?.aborted) break;
+          const res = await synthesizeNgoziLineVoice(lines[i], voiceName, voicePreset.speechStyle);
+          if (res.ok === true) {
+            lines[i] = {
+              ...lines[i],
+              realDurationSec: res.realDurationSec,
+              audioBase64: res.audioBase64,
+              audioMimeType: 'audio/wav',
+              audioSource: 'gemini-tts',
+              ttsVoiceUsed: res.voiceUsed
+            };
+            voicedCount += 1;
+          } else {
+            const errText = (res as { ok: false; error: string }).error;
+            lines[i] = { ...lines[i], ttsError: errText };
+            ttsFailureMsg = errText;
+            break;
+          }
+        }
+      }
+
+      const issues = validateLessonAccuracy(lines, false);
+      const lessonPayload = {
+        title,
+        rawScript: finalScript,
+        animationTheme,
+        lines,
+        voiceName,
+        createdAt: new Date().toISOString()
+      };
+
+      if (ctx.onOpenNgoziLesson) {
+        ctx.onOpenNgoziLesson(lessonPayload);
+      } else {
+        ctx.setActiveTab('ngozi-lab');
+      }
+
+      const verifiedSummary =
+        voicedCount === lines.length
+          ? `Verified: Built ${lines.length} 3D animated scenes (${animationTheme || 'phonics_classroom'}), measured real Gemini TTS WAV durations for all ${voicedCount}/${lines.length} lines (${lines.reduce((acc, l) => acc + (l.realDurationSec || 0) + (l.pauseAfterSec || 0), 0).toFixed(2)}s timeline), and opened Teacher Ngozi Video Lab ready for final canvas render & verification.`
+          : `Built ${lines.length} 3D animated scenes (${animationTheme || 'phonics_classroom'}) and opened Teacher Ngozi Video Lab. Voiced ${voicedCount}/${lines.length} clips (${ttsFailureMsg || 'Gemini TTS unavailable — generate or upload audio clips in Teacher Ngozi Video Lab before rendering'}).`;
+
+      return {
+        success: true,
+        executedActionName: 'createTeacherNgoziLessonVideo',
+        message: `${NGOZI_BRAND_NAME} ("${title}"): ${verifiedSummary} Note: Upload Teacher Ngozi's real photo inside the Lab to feature her verbatim in Intro & Outro, then click "Render & Verify Video" to run the 2% duration & audio check before downloading. Open accuracy notes: ${issues.length}.`,
+        data: { lesson: lessonPayload, targetTab: 'ngozi-lab' }
+      };
     }
   }
 ];

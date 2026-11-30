@@ -15,6 +15,34 @@ export interface VixoraToolEntry {
 
 export const VIXORA_TOOLS_REGISTRY: VixoraToolEntry[] = [
   {
+    id: 'tool_teacher_ngozi_lab',
+    name: 'Teacher Ngozi Video Lab',
+    shortDescription: 'Animated phonics & children’s educational videos with real Gemini TTS timings & verified MP4/WebM export.',
+    fullDescription: 'Children’s lesson studio for Teacher Ngozi’s Little Learners (READ • SPEAK • LEARN • GROW!). Splits scripts into scenes, synthesizes crisp pure phonics clips, adds 3-second silent answer pauses, highlights first letters, mixes 10–15% legal music + SFX, and exports verified video.',
+    category: 'video',
+    icon: 'fa-chalkboard-user',
+    gradient: 'from-amber-500 to-teal-600',
+    badge: 'PHONICS LAB',
+    actionType: 'tab',
+    targetTab: 'ngozi-lab',
+    suggestedPrompt: 'Create a Teacher Ngozi phonics lesson video for the letter H (/h/ as in Hat) with a 3-second pause question',
+    keywords: ['teacher ngozi', 'ngozi', 'phonics', 'little learners', 'kids video', 'children', 'letters', 'reading', 'video lab']
+  },
+  {
+    id: 'tool_mini_apps',
+    name: 'Mini Apps Studio',
+    shortDescription: 'Build and run interactive calculators, trackers, widgets, and custom mini apps inside Vixora.',
+    fullDescription: 'Create self-contained interactive mini apps directly inside Vixora Studio without needing GitHub. Save persistent user data, edit code, and launch mini apps anytime.',
+    category: 'creative',
+    icon: 'fa-cubes',
+    gradient: 'from-violet-500 to-indigo-600',
+    badge: 'IN-APP',
+    actionType: 'tab',
+    targetTab: 'mini-apps',
+    suggestedPrompt: 'Create a mini app inside Vixora for a daily creator habit tracker',
+    keywords: ['mini app', 'mini apps', 'feature', 'custom tool', 'widget', 'in-app', 'calculator', 'tracker']
+  },
+  {
     id: 'tool_autopilot',
     name: 'AI Autopilot Video Producer',
     shortDescription: 'Cook complete faceless videos automatically with script, voice, B-roll & captions.',

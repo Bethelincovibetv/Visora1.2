@@ -9,7 +9,11 @@ import {
   AgentStreamEvent,
   CodingAgentSettings,
   CODING_AGENT_SETTINGS_STORAGE_KEY,
-  DEFAULT_CODING_AGENT_SETTINGS
+  DEFAULT_CODING_AGENT_SETTINGS,
+  DEFAULT_CODING_AGENT_SYSTEM_INSTRUCTION,
+  PREVIOUS_DEFAULT_CODING_AGENT_SYSTEM_INSTRUCTION,
+  VIXORA_OWN_REPO_FULL_NAME,
+  VIXORA_OWN_REPO_URL
 } from '../services/codingAgentConfig';
 import { CodingAgentProgressCard, CodingAgentRunState } from './CodingAgentProgressCard';
 import { CodingAgentSettingsModal } from './CodingAgentSettingsModal';
@@ -21,6 +25,8 @@ export interface VideoResultData {
   topic: string;
   scriptText: string;
   videoUrl: string;
+  downloadUrl?: string;
+  isCompiledPackage?: boolean;
   previewImageUrl?: string;
   aspectRatio: 'vertical' | 'horizontal' | 'square';
   duration: string;
@@ -118,6 +124,12 @@ export const CLAUDE_STYLE_AGENTS: AgentPersona[] = [
     welcomeText: "How far my creator! 👋 I am Vixora, your Ultimate AI Studio Assistant, Video Producer, and Autonomous Software Engineer! I can cook complete viral videos, build and deploy full websites & web apps live on Vercel, manage & modify your GitHub and Vixora repos, and run self-diagnostics to fix code issues automatically. What are we building, deploying, or cooking today?",
     suggestedPrompts: [
       {
+        title: 'Create In-App Mini App',
+        desc: 'Build custom tools inside Vixora (no GitHub)',
+        prompt: 'Create a mini app inside the app for a Creator Sponsorship Rate & RPM Profit Calculator',
+        icon: 'fa-cubes'
+      },
+      {
         title: 'Build & Deploy on Vercel',
         desc: 'Architect, code & launch live on Vercel',
         prompt: 'Build a modern SaaS landing website for an AI Fitness Coach and deploy it live on Vercel',
@@ -128,12 +140,6 @@ export const CLAUDE_STYLE_AGENTS: AgentPersona[] = [
         desc: 'List repos, edit code or deploy to Vercel',
         prompt: 'List my GitHub repositories and show which ones are Vixora projects',
         icon: 'fa-code-branch'
-      },
-      {
-        title: 'Self-Heal & Check Vixora',
-        desc: 'Run diagnostics & auto-fix issues',
-        prompt: 'Run a full Vixora self-diagnostic check and tell me if any code problem needs fixing',
-        icon: 'fa-screwdriver-wrench'
       },
       {
         title: 'Cook a 30s Viral Video',
@@ -147,8 +153,21 @@ export const CLAUDE_STYLE_AGENTS: AgentPersona[] = [
 
 // --- HELPERS FOR AUTOMATED AGENT VIDEO CREATION ---
 
+export const isTeacherNgoziVideoIntent = (text: string) => {
+  const t = text.toLowerCase();
+  return (
+    t.includes('teacher ngozi') ||
+    t.includes('little learners') ||
+    t.includes('ngozi lab') ||
+    t.includes('ngozi video') ||
+    /\bphonics\b/.test(t) ||
+    (t.includes('read') && t.includes('speak') && t.includes('learn') && t.includes('grow'))
+  );
+};
+
 export const isVideoCreationIntent = (text: string) => {
   const t = text.toLowerCase();
+  if (isTeacherNgoziVideoIntent(t)) return false;
   return (
     (t.includes('cook') && (t.includes('video') || t.includes('tiktok') || t.includes('short') || t.includes('reel'))) ||
     (t.includes('create') && (t.includes('video') || t.includes('short') || t.includes('reel'))) ||
@@ -169,9 +188,36 @@ export const extractTopicFromPrompt = (text: string) => {
   return cleaned || text.slice(0, 50);
 };
 
+export const isInAppMiniAppIntent = (text: string) => {
+  const t = text.toLowerCase();
+  if (isVideoCreationIntent(t) || isTeacherNgoziVideoIntent(t)) return false;
+  // Never hijack explicit workspace source code edits or explicit GitHub repo requests
+  if (/\.(tsx?|jsx?|css|py|ts|js)\b/i.test(t) || t.includes('server.ts') || t.includes('app.tsx')) {
+    return false;
+  }
+  const explicitlyWantsGitHubOnly =
+    (t.includes('github') || t.includes('vercel') || t.includes('new repo') || t.includes('create repo')) &&
+    !t.includes('not on github') &&
+    !t.includes('not on gith') &&
+    !t.includes('no github') &&
+    !t.includes('without github') &&
+    !t.includes('inside the app') &&
+    !t.includes('inside app') &&
+    !t.includes('inside vixora');
+  if (explicitlyWantsGitHubOnly) return false;
+
+  const mentionsMiniApp = /\bmini[\s-]?app\b|\bminiapp\b|\bmicro[\s-]?app\b/i.test(t);
+  const mentionsInAppFeature =
+    /\b(inside the app|inside this app|inside vixora|in-app|in app|within the app)\b/i.test(t) &&
+    /\b(create|build|make|add|generate|feature|tool|app|widget|tracker|calculator|planner|game|converter|dashboard)\b/i.test(t);
+
+  return mentionsMiniApp || mentionsInAppFeature;
+};
+
 export const isWorkspaceCodingIntent = (text: string) => {
   const t = text.toLowerCase();
-  if (isVideoCreationIntent(t)) return false;
+  if (isVideoCreationIntent(t) || isTeacherNgoziVideoIntent(t)) return false;
+  if (isInAppMiniAppIntent(t)) return false;
   if (
     t.includes('github') ||
     t.includes('vercel') ||
@@ -302,15 +348,32 @@ export const ChatVideoResultCard: React.FC<{
 }> = ({ result, onOpenSequencer, themeMode = 'dark' }) => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [activeSceneIdx, setActiveSceneIdx] = useState(0);
+  const [previewMode, setPreviewMode] = useState<'compiled' | 'scene'>(result.videoUrl ? 'compiled' : 'scene');
   const [showFullScript, setShowFullScript] = useState(false);
   const [isCopiedScript, setIsCopiedScript] = useState(false);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
+  const [isExportingVideo, setIsExportingVideo] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportedVideoData, setExportedVideoData] = useState<{
+    videoUrl: string;
+    downloadUrl: string;
+    filename: string;
+  } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
 
   const currentScene = result.scenes[activeSceneIdx] || result.scenes[0];
-  const videoSrc = currentScene?.videoUrl || result.videoUrl;
+  const compiledPlayableUrl = exportedVideoData?.videoUrl || result.videoUrl;
+  const videoSrc =
+    previewMode === 'compiled' && compiledPlayableUrl
+      ? compiledPlayableUrl
+      : currentScene?.videoUrl || compiledPlayableUrl;
+  const directDownloadHref =
+    exportedVideoData?.downloadUrl ||
+    result.downloadUrl ||
+    result.videoUrl;
+  const defaultDownloadFilename = `${result.topic.slice(0, 28).replace(/[^a-zA-Z0-9_-]+/g, '_') || 'vixora_video'}_compiled.mp4`;
 
   const toggleVideoPlay = () => {
     if (!videoRef.current) return;
@@ -342,6 +405,47 @@ export const ChatVideoResultCard: React.FC<{
     } catch {}
   };
 
+  const handleExportVideo = async () => {
+    if (isExportingVideo) return;
+    setIsExportingVideo(true);
+    setExportError(null);
+    try {
+      const res = await fetch('/api/videos/compile-export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          topic: result.topic,
+          script: result.scriptText,
+          aspect_ratio: result.aspectRatio,
+          duration: result.duration,
+          resolution: '1080p',
+          scenes: result.scenes.map(s => ({
+            title: s.title,
+            thumbnail: s.thumbnail,
+            videoUrl: s.videoUrl,
+            duration: s.duration
+          })),
+          voiceoverDataUrl: result.voiceoverUrl || undefined,
+          voice: result.voiceName || 'Kore'
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok || !data?.result?.downloadUrl) {
+        throw new Error(data?.error || 'Export render failed');
+      }
+      setExportedVideoData({
+        videoUrl: data.result.videoUrl,
+        downloadUrl: data.result.downloadUrl,
+        filename: data.result.filename || defaultDownloadFilename
+      });
+      setPreviewMode('compiled');
+    } catch (err: any) {
+      setExportError(err?.message || 'Failed to render export video.');
+    } finally {
+      setIsExportingVideo(false);
+    }
+  };
+
   return (
     <div className="w-full mt-3 rounded-2xl overflow-hidden border border-orange-500/50 bg-slate-950/95 shadow-2xl text-white animate-rise">
       {/* 1. TOP VIDEO HEADER BAR */}
@@ -354,7 +458,7 @@ export const ChatVideoResultCard: React.FC<{
             <h4 className="text-xs font-black uppercase tracking-tight text-white truncate">
               {result.topic}
             </h4>
-            <div className="flex items-center gap-1.5 text-[8.5px] font-bold text-slate-300">
+            <div className="flex items-center gap-1.5 text-[8.5px] font-bold text-slate-300 flex-wrap">
               <span className="px-1.5 py-0.2 rounded bg-orange-500/20 text-orange-400 border border-orange-500/30">
                 {result.aspectRatio === 'vertical' ? '9:16 Shorts' : result.aspectRatio === 'horizontal' ? '16:9 YouTube' : '1:1 Square'}
               </span>
@@ -363,7 +467,9 @@ export const ChatVideoResultCard: React.FC<{
               <span>•</span>
               <span>{result.scenes.length} Scenes</span>
               <span>•</span>
-              <span className="text-emerald-400 font-mono">1080p HD</span>
+              <span className="text-emerald-400 font-mono">
+                {exportedVideoData ? '1080p Export Ready' : result.isCompiledPackage ? 'Compiled MP4 Ready' : 'HD Ready'}
+              </span>
             </div>
           </div>
         </div>
@@ -374,24 +480,25 @@ export const ChatVideoResultCard: React.FC<{
           className="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-orange-500 to-amber-500 text-white text-[9.5px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md hover:scale-105 active:scale-95 transition-all shrink-0 cursor-pointer"
           title="Open in Creator Studio Sequencer"
         >
-          <i className="fa-solid fa-arrow-up-right-from-square text-[8px]"></i>
+          <i className="fa-solid fa-sliders text-[8px]"></i>
           <span>Edit in Studio</span>
         </button>
       </div>
 
-      {/* 2. MAIN VIDEO PREVIEW PLAYER (Interactive & Playable) */}
+      {/* 2. MAIN VIDEO PREVIEW PLAYER (Compiled Result First, Interactive & Playable) */}
       <div className="relative w-full aspect-[16/9] sm:aspect-[16/10] bg-black flex items-center justify-center overflow-hidden group">
         {videoSrc ? (
           <video
+            key={videoSrc}
             ref={videoRef}
             src={videoSrc}
             poster={currentScene?.thumbnail || result.previewImageUrl}
+            controls
             playsInline
             loop
             onPlay={() => setIsPlaying(true)}
             onPause={() => setIsPlaying(false)}
-            onClick={toggleVideoPlay}
-            className="w-full h-full object-cover cursor-pointer"
+            className="w-full h-full object-contain bg-black cursor-pointer"
           />
         ) : (
           <img
@@ -401,26 +508,28 @@ export const ChatVideoResultCard: React.FC<{
           />
         )}
 
-        {/* Big Center Play/Pause Button Overlay */}
-        <button
-          type="button"
-          onClick={toggleVideoPlay}
-          className={`absolute w-12 h-12 rounded-full bg-black/70 hover:bg-orange-600/90 border border-white/40 backdrop-blur-md text-white flex items-center justify-center text-lg shadow-2xl transition-all active:scale-90 cursor-pointer ${
-            isPlaying ? 'opacity-0 group-hover:opacity-100' : 'opacity-100'
-          }`}
-          title={isPlaying ? "Pause Video" : "Play Video"}
-        >
-          <i className={`fa-solid ${isPlaying ? 'fa-pause' : 'fa-play ml-0.5'}`}></i>
-        </button>
-
-        {/* Video Bottom Overlay Pill: Scene Label */}
-        <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between text-[9px] pointer-events-none">
-          <span className="px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-md text-white border border-white/10 font-bold truncate max-w-[220px]">
-            Scene {activeSceneIdx + 1}: {currentScene?.title || currentScene?.query || result.topic}
+        {/* Top-left playback source indicator + quick switch back to compiled */}
+        <div className="absolute top-2 left-2 right-2 flex items-center justify-between gap-2 pointer-events-none">
+          <span className="px-2 py-0.5 rounded-md bg-black/80 backdrop-blur-md text-white border border-white/15 text-[9px] font-bold truncate max-w-[240px]">
+            {previewMode === 'compiled'
+              ? `Compiled Master Cut (${result.scenes.length} Scenes + Captions${result.voiceoverUrl ? ' + Voice' : ''})`
+              : `Scene ${activeSceneIdx + 1}: ${currentScene?.title || currentScene?.query || result.topic}`}
           </span>
-          <span className="px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-md text-emerald-400 font-mono font-bold">
-            Ready
-          </span>
+          {previewMode === 'scene' && compiledPlayableUrl && (
+            <button
+              type="button"
+              onClick={() => {
+                setPreviewMode('compiled');
+                if (videoRef.current) {
+                  videoRef.current.currentTime = 0;
+                  videoRef.current.play().catch(() => {});
+                }
+              }}
+              className="pointer-events-auto px-2 py-0.5 rounded-md bg-orange-500 hover:bg-orange-400 text-white text-[9px] font-black uppercase tracking-wider shadow cursor-pointer"
+            >
+              Play Compiled Cut
+            </button>
+          )}
         </div>
       </div>
 
@@ -428,21 +537,33 @@ export const ChatVideoResultCard: React.FC<{
       <div className="p-2.5 bg-slate-950/80 border-t border-b border-white/10">
         <div className="flex items-center justify-between mb-1.5 px-1">
           <span className="text-[9px] font-black uppercase text-slate-400 tracking-wider">
-            Sourced Scene Beats ({result.scenes.length} Clips)
+            Compiled Scenes ({result.scenes.length} Clips)
           </span>
-          <span className="text-[8.5px] text-orange-400 font-bold">
-            Click thumbnail to preview clip
-          </span>
+          <div className="flex items-center gap-2">
+            {previewMode === 'scene' && compiledPlayableUrl && (
+              <button
+                type="button"
+                onClick={() => setPreviewMode('compiled')}
+                className="text-[8.5px] text-emerald-400 hover:text-emerald-300 font-black uppercase cursor-pointer"
+              >
+                Back to Compiled Video
+              </button>
+            )}
+            <span className="text-[8.5px] text-orange-400 font-bold">
+              Tap clip to inspect
+            </span>
+          </div>
         </div>
 
         <div className="flex gap-2 overflow-x-auto pb-1 scrollbar-none">
           {result.scenes.map((scene, idx) => {
-            const isSelected = idx === activeSceneIdx;
+            const isSelected = previewMode === 'scene' && idx === activeSceneIdx;
             return (
               <button
                 key={scene.id || idx}
                 type="button"
                 onClick={() => {
+                  setPreviewMode('scene');
                   setActiveSceneIdx(idx);
                   if (videoRef.current) {
                     videoRef.current.currentTime = 0;
@@ -453,7 +574,7 @@ export const ChatVideoResultCard: React.FC<{
                 className={`relative w-20 h-14 rounded-xl overflow-hidden border shrink-0 transition-all text-left group cursor-pointer ${
                   isSelected
                     ? 'border-orange-500 shadow-md ring-2 ring-orange-500/50 scale-102'
-                    : 'border-white/10 hover:border-white/30 opacity-70 hover:opacity-100'
+                    : 'border-white/10 hover:border-white/30 opacity-75 hover:opacity-100'
                 }`}
               >
                 <img
@@ -490,7 +611,7 @@ export const ChatVideoResultCard: React.FC<{
               type="button"
               onClick={toggleAudioPlay}
               className="w-7 h-7 rounded-lg bg-emerald-500/20 hover:bg-emerald-500 text-emerald-400 hover:text-white border border-emerald-500/40 flex items-center justify-center text-xs transition-all active:scale-95 shrink-0 cursor-pointer"
-              title={isAudioPlaying ? "Pause Audio" : "Listen to Voiceover"}
+              title={isAudioPlaying ? 'Pause Audio' : 'Listen to Voiceover'}
             >
               <i className={`fa-solid ${isAudioPlaying ? 'fa-pause' : 'fa-play ml-0.5'}`}></i>
             </button>
@@ -500,7 +621,7 @@ export const ChatVideoResultCard: React.FC<{
                 <span className="text-emerald-400">({result.voiceName || 'Kore'})</span>
               </p>
               <p className="text-[8px] text-slate-400 truncate">
-                Studio synthesized speech
+                Synced into compiled audio track
               </p>
             </div>
           </div>
@@ -511,8 +632,8 @@ export const ChatVideoResultCard: React.FC<{
         </div>
       )}
 
-      {/* 5. VIRAL SCRIPT DRAWER (Collapsible with 1-Click Copy) */}
-      <div className="p-3 bg-slate-950/40 space-y-2">
+      {/* 5. VIRAL SCRIPT DRAWER & INTERACTIVE STUDIO CONTROLS */}
+      <div className="p-3 bg-slate-950/40 space-y-2.5">
         <div className="flex items-center justify-between">
           <button
             type="button"
@@ -539,29 +660,71 @@ export const ChatVideoResultCard: React.FC<{
           </div>
         )}
 
-        {/* 6. ACTION BUTTONS ROW */}
-        <div className="pt-2 flex flex-wrap items-center gap-2">
+        {exportError && (
+          <div className="px-3 py-2 rounded-xl bg-red-500/15 border border-red-500/40 text-red-300 text-[10px] font-bold">
+            {exportError}
+          </div>
+        )}
+
+        {exportedVideoData && (
+          <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[10px] font-bold text-emerald-300">
+              <i className="fa-solid fa-circle-check"></i>
+              <span>1080p MP4 Export Ready</span>
+            </div>
+            <a
+              href={exportedVideoData.downloadUrl}
+              download={exportedVideoData.filename}
+              className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition-all"
+            >
+              <i className="fa-solid fa-download"></i>
+              <span>Download Video</span>
+            </a>
+          </div>
+        )}
+
+        {/* 6. EXPLICIT CHAT VIDEO ACTIONS: [Export Video] | [Download] | [Edit in Studio] */}
+        <div className="pt-1 grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <button
+            type="button"
+            onClick={handleExportVideo}
+            disabled={isExportingVideo}
+            className="py-2.5 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-60 text-slate-950 text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-lg active:scale-98 transition-all cursor-pointer"
+          >
+            <i className={`fa-solid ${isExportingVideo ? 'fa-circle-notch animate-spin' : 'fa-file-export'}`}></i>
+            <span>{isExportingVideo ? 'Exporting 1080p...' : 'Export Video'}</span>
+          </button>
+
+          {directDownloadHref ? (
+            <a
+              href={directDownloadHref}
+              download={exportedVideoData?.filename || defaultDownloadFilename}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all active:scale-98 cursor-pointer"
+            >
+              <i className="fa-solid fa-download text-orange-400"></i>
+              <span>Download</span>
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              className="py-2.5 px-3 rounded-xl bg-white/5 border border-white/10 text-slate-500 text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 opacity-60 cursor-not-allowed"
+            >
+              <i className="fa-solid fa-download"></i>
+              <span>Download</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => onOpenSequencer(result)}
-            className="flex-1 min-w-[140px] py-2.5 px-3 rounded-xl bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 text-white text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-lg active:scale-98 transition-all cursor-pointer"
+            className="py-2.5 px-3 rounded-xl bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 text-white text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-lg active:scale-98 transition-all cursor-pointer"
           >
-            <i className="fa-solid fa-film"></i>
-            <span>Open in Video Creator</span>
+            <i className="fa-solid fa-sliders"></i>
+            <span>Edit in Studio</span>
           </button>
-
-          {result.videoUrl && (
-            <a
-              href={result.videoUrl}
-              download={`${result.topic.slice(0, 25).replace(/\s+/g, '_')}_vixora.mp4`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="py-2.5 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-white text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all active:scale-98 cursor-pointer"
-            >
-              <i className="fa-solid fa-download text-ggd-orange"></i>
-              <span>Download MP4</span>
-            </a>
-          )}
         </div>
       </div>
     </div>
@@ -572,7 +735,9 @@ export const ChatVideoResultCard: React.FC<{
 
 export const ChatCodingProgressCard: React.FC<{ progress: CodingProgressData }> = ({ progress }) => {
   const modeLabel =
-    progress.mode === 'self-heal'
+    progress.mode === 'mini-app'
+      ? 'In-App Mini App Builder'
+      : progress.mode === 'self-heal'
       ? 'Self-Healing Engineer'
       : progress.mode === 'modify'
       ? 'GitHub Repo Editor'
@@ -632,7 +797,8 @@ export const ChatCodingResultCard: React.FC<{
   result: CodingResultData;
   onQuickPrompt?: (prompt: string) => void;
   onOpenFullPreview?: (fullscreen?: boolean) => void;
-}> = ({ result, onQuickPrompt, onOpenFullPreview }) => {
+  onOpenMiniApp?: (miniAppId: string) => void;
+}> = ({ result, onQuickPrompt, onOpenFullPreview, onOpenMiniApp }) => {
   const [activeView, setActiveView] = useState<'preview' | 'code' | 'repos' | 'vercel'>(
     result.previewHtml
       ? 'preview'
@@ -710,6 +876,17 @@ export const ChatCodingResultCard: React.FC<{
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+          {result.kind === 'mini-app' && result.miniAppId && onOpenMiniApp && (
+            <button
+              type="button"
+              onClick={() => onOpenMiniApp(result.miniAppId!)}
+              className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-[9px] font-black uppercase tracking-wider flex items-center gap-1 shadow-md cursor-pointer whitespace-nowrap shrink-0"
+              title="Open and use this Mini App inside Vixora Mini Apps Studio"
+            >
+              <i className="fa-solid fa-cubes"></i>
+              <span>Open Mini App</span>
+            </button>
+          )}
           {onOpenFullPreview && (result.previewHtml || files.length > 0 || result.liveUrl || result.pagesUrl) && (
             <>
               <button
@@ -1144,16 +1321,18 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
       const raw = localStorage.getItem(CODING_AGENT_SETTINGS_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
+        const savedInstruction = typeof parsed.systemInstruction === 'string' ? parsed.systemInstruction.trim() : '';
+        const shouldUpgradeDefault =
+          !savedInstruction || savedInstruction === PREVIOUS_DEFAULT_CODING_AGENT_SYSTEM_INSTRUCTION.trim();
         return {
           model: typeof parsed.model === 'string' && parsed.model ? parsed.model : DEFAULT_CODING_AGENT_SETTINGS.model,
           temperature:
             typeof parsed.temperature === 'number' && !Number.isNaN(parsed.temperature)
               ? parsed.temperature
               : DEFAULT_CODING_AGENT_SETTINGS.temperature,
-          systemInstruction:
-            typeof parsed.systemInstruction === 'string' && parsed.systemInstruction.trim()
-              ? parsed.systemInstruction
-              : DEFAULT_CODING_AGENT_SETTINGS.systemInstruction
+          systemInstruction: shouldUpgradeDefault
+            ? DEFAULT_CODING_AGENT_SYSTEM_INSTRUCTION
+            : savedInstruction
         };
       }
     } catch {}
@@ -1212,6 +1391,7 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const activeCodingRunIdRef = useRef<string | null>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
 
   const refreshVercelStatus = async () => {
@@ -1473,6 +1653,17 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
   // --- CHAT INTERACTION & AI GENERATION ---
 
   const interruptAi = () => {
+    const activeRunId = activeCodingRunIdRef.current;
+    activeCodingRunIdRef.current = null;
+    if (activeRunId) {
+      fetch('/api/coder/agent-stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId: activeRunId }),
+        keepalive: true
+      }).catch(() => {});
+    }
+
     if (abortControllerRef.current) {
       try {
         abortControllerRef.current.abort();
@@ -1500,7 +1691,7 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
                 ? {
                     ...m,
                     isThinking: false,
-                    text: 'Coding agent run stopped by user.',
+                    text: 'Coding agent run stopped immediately by user.',
                     agentLoopRun: {
                       ...m.agentLoopRun,
                       isRunning: false,
@@ -1627,6 +1818,9 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
         (agentExecutionMode === 'coder' || isWorkspaceCodingIntent(fullPromptText));
 
       if (shouldRunCodingLoop) {
+        const codingRunId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        activeCodingRunIdRef.current = codingRunId;
+
         const initialRunState: CodingAgentRunState = {
           isRunning: true,
           phase: 'planning',
@@ -1680,6 +1874,7 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
           headers: { 'Content-Type': 'application/json' },
           signal: currentController.signal,
           body: JSON.stringify({
+            runId: codingRunId,
             prompt: fullPromptText,
             history: historySnapshot,
             model: codingSettings.model,
@@ -1694,11 +1889,17 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
         }
 
         const reader = sseRes.body.getReader();
+        const onClientAbort = () => {
+          reader.cancel().catch(() => {});
+        };
+        currentController.signal.addEventListener('abort', onClientAbort, { once: true });
+
         const decoder = new TextDecoder();
         let buffer = '';
         let receivedDone = false;
 
         const handleStreamEvent = (evt: AgentStreamEvent) => {
+          if (currentController.signal.aborted) return;
           if (evt.type === 'task_list') {
             patchThinkingRun(prev => ({ ...prev, tasks: evt.tasks }));
           } else if (evt.type === 'status') {
@@ -1738,6 +1939,25 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
             }));
           } else if (evt.type === 'done') {
             receivedDone = true;
+            activeCodingRunIdRef.current = null;
+
+            const standaloneHtml = evt.modifiedFiles.find(
+              f => /\.html?$/i.test(f.path) && f.path !== 'index.html' && !/<script[^>]+src=["'][^"']*\.(tsx?|jsx)["']/i.test(f.content)
+            );
+            const attachedCodingResult: CodingResultData | undefined = standaloneHtml
+              ? {
+                  kind: 'build',
+                  title: standaloneHtml.path,
+                  summary: evt.summary || `Updated ${standaloneHtml.path} preview.`,
+                  files: evt.modifiedFiles.map(f => ({ path: f.path, content: f.content, reason: f.reason })),
+                  previewHtml: standaloneHtml.content
+                }
+              : undefined;
+
+            if (evt.modifiedFiles.length > 0 && !evt.aborted) {
+              setPreviewReloadSignal(n => n + 1);
+            }
+
             patchThinkingRun(
               prev => ({
                 ...prev,
@@ -1755,6 +1975,7 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
               {
                 isThinking: false,
                 text: evt.summary,
+                codingResult: attachedCodingResult,
                 actionBadge: evt.aborted
                   ? 'Stopped'
                   : evt.modifiedFiles.length > 0
@@ -1762,27 +1983,38 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
                   : 'Code Inspection Complete'
               }
             );
+            if (attachedCodingResult) {
+              setSelectedPreviewId(thinkingMsgId);
+            }
           }
         };
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
-          buffer = frames.pop() || '';
-          for (const frame of frames) {
-            const dataLines = frame
-              .split('\n')
-              .filter(line => line.startsWith('data:'))
-              .map(line => line.slice(5).trim());
-            if (dataLines.length === 0) continue;
-            try {
-              const parsed = JSON.parse(dataLines.join('\n')) as AgentStreamEvent;
-              handleStreamEvent(parsed);
-            } catch {
-              // ignore malformed SSE chunk
+        try {
+          while (!currentController.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done || currentController.signal.aborted) break;
+            buffer += decoder.decode(value, { stream: true });
+            const frames = buffer.split('\n\n');
+            buffer = frames.pop() || '';
+            for (const frame of frames) {
+              if (currentController.signal.aborted) break;
+              const dataLines = frame
+                .split('\n')
+                .filter(line => line.startsWith('data:'))
+                .map(line => line.slice(5).trim());
+              if (dataLines.length === 0) continue;
+              try {
+                const parsed = JSON.parse(dataLines.join('\n')) as AgentStreamEvent;
+                handleStreamEvent(parsed);
+              } catch {
+                // ignore malformed SSE chunk
+              }
             }
+          }
+        } finally {
+          currentController.signal.removeEventListener('abort', onClientAbort);
+          if (activeCodingRunIdRef.current === codingRunId) {
+            activeCodingRunIdRef.current = null;
           }
         }
 
@@ -1800,10 +2032,17 @@ export const VixoraTextChatPanel: React.FC<VixoraTextChatPanelProps> = ({
       if (activeAgent.id === 'vixora_coach') {
         systemInstruction = `${codingSettings.systemInstruction}
 
-ADDITIONAL STUDIO CONTEXT FOR VIXORA CREATOR WORKSPACE:
+VIXORA MINI APPS, REPOSITORY & CREATOR STUDIO WORKFLOW:
 Address the user (${appContext.userFullName || 'Creator'}) clearly. No asterisks (*).
-- For video production & studio navigation tools, use: configureAndCreateAutopilotVideo, navigateToTab, changeVoiceoverSettings, changeCaptionStyle, editVideoScript, generateFlyerImage, setVideoPreferences, changeMusicSettings, directVideoMotionGraphics.
-- Only use manageGitHubRepositories, buildWebsiteOrAppOnGitHub, modifyGitHubRepository, or deployToVercel when the user EXPLICITLY requests GitHub or Vercel actions. Never commit, push, or deploy automatically.
+- In-App Mini Apps & Custom Features (NO GITHUB): Whenever the user asks to create, build, add, or update a mini app, custom feature, interactive tool, widget, calculator, tracker, planner, or game to use INSIDE Vixora (or says "inside the app", "not on GitHub"), ALWAYS call createInAppMiniApp! Use manageInAppMiniApps to list, open, or delete installed mini apps. Never push in-app mini apps to GitHub.
+- Teacher Ngozi's Little Learners (Phonics & Kids Educational Videos): Whenever the user asks to build a Teacher Ngozi lesson video, phonics video, or children's educational animated video (ages 4-7, pure sounds like /h/, 3s question pauses, READ • SPEAK • LEARN • GROW!), ALWAYS call createTeacherNgoziLessonVideo! It splits scenes, checks phonics accuracy, synthesizes per-line Gemini TTS WAV clips with real measured durations, and opens Teacher Ngozi Video Lab for verified MP4/WebM export. Never pass fake timings or pretend a storyboard is a finished video.
+- Vixora's own GitHub repository is ${VIXORA_OWN_REPO_FULL_NAME} (${VIXORA_OWN_REPO_URL}). Whenever the user explicitly asks to inspect, update, fix, or sync Vixora's GitHub repository, target ${VIXORA_OWN_REPO_FULL_NAME}.
+- Software, Web & Game Builds: Deliver 100% complete, bug-free runnable code (zero // TODO or placeholder snippets). Integrate Pexels stock media via /api/media/pexels?query=...&type=photo|video and custom AI visuals via https://image.pollinations.ai/prompt/{encoded_description}?nologo=true.
+- Video Production & Studio Workflow: Never stop at raw stock clip lists as the final deliverable — always invoke configureAndCreateAutopilotVideo to compile scenes, captions, and narration into a packaged playable video rendered in chat with [Export Video], [Download], and [Edit in Studio] controls.
+- For studio navigation & media tools, use: configureAndCreateAutopilotVideo, createTeacherNgoziLessonVideo, navigateToTab (including ngozi-lab and mini-apps), changeVoiceoverSettings, changeCaptionStyle, editVideoScript, generateFlyerImage, setVideoPreferences, changeMusicSettings, directVideoMotionGraphics.
+- For explicit GitHub or Vercel requests ONLY, use: manageGitHubRepositories, buildWebsiteOrAppOnGitHub, modifyGitHubRepository, selfDiagnoseAndUpdateVixora, deployToVercel. Never commit, push, or deploy automatically without user request.
+- Execute tools and deliver results directly (action-first) without conversational filler.
+Installed in-app Mini Apps (${appContext.miniApps?.length || 0}): ${appContext.miniApps && appContext.miniApps.length > 0 ? appContext.miniApps.map(m => `${m.name} [${m.id}]`).join(', ') : 'None yet'}.
 Current GitHub status: ${githubStatus.connected || connectedViaInlinePat ? `Connected${githubStatus.login ? ` as @${githubStatus.login}` : ''}` : 'Not connected yet'}.
 Current Vercel secret status: ${vercelStatus.connected ? `Ready (@${vercelStatus.username})` : vercelStatus.configured ? 'Secret set (check auth)' : 'VERCEL_TOKEN secret not set yet'}.`;
       } else if (activeAgent.id === 'video_director') {
@@ -1854,11 +2093,14 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
       let targetNavTab: string | undefined;
       let createdVideoResult: VideoResultData | undefined;
       let createdCodingResult: CodingResultData | undefined;
+      let createdNgoziLesson = false;
 
       // Real-time Context with Live Stepper Progress Callbacks
       const chatContext: VixoraAppContext = {
         ...appContext,
+        abortSignal: currentController.signal,
         onCodingProgress: (prog) => {
+          if (currentController.signal.aborted) return;
           setSessions(prev =>
             prev.map(s => {
               if (s.id === activeSessionId) {
@@ -1886,7 +2128,9 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
           }
           return appContext.createAutomatedVideoWithAgent({
             ...opts,
+            signal: opts.signal || currentController.signal,
             onProgress: (prog) => {
+              if (currentController.signal.aborted) return;
               setSessions(prev =>
                 prev.map(s => {
                   if (s.id === activeSessionId) {
@@ -1913,24 +2157,27 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
       };
 
       // Execute via backend Gemini generation proxy endpoint
+      const agentToolsConfig = [
+        {
+          functionDeclarations: VIXORA_AGENT_TOOLS.map(t => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters
+          }))
+        }
+      ];
+
       try {
         const apiRes = await fetch('/api/gemini/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: currentController.signal,
           body: JSON.stringify({
             model: 'gemini-3.1-flash-lite',
             contents: historyTurns,
             config: {
               systemInstruction,
-              tools: [
-                {
-                  functionDeclarations: VIXORA_AGENT_TOOLS.map(t => ({
-                    name: t.name,
-                    description: t.description,
-                    parameters: t.parameters
-                  }))
-                }
-              ]
+              tools: agentToolsConfig
             }
           })
         });
@@ -1940,19 +2187,24 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
           throw new Error(apiData.error || 'Server-side AI chat generation failed');
         }
         const responseTextVal = apiData.text || '';
+        const modelContent = apiData.candidates?.[0]?.content;
         const functionCalls =
-          apiData.candidates?.[0]?.content?.parts?.filter((p: any) => p.functionCall).map((p: any) => p.functionCall) ||
-          [];
+          modelContent?.parts?.filter((p: any) => p.functionCall).map((p: any) => p.functionCall) || [];
 
         if (currentController.signal.aborted) return;
         responseText = responseTextVal;
 
-        // Execute function calls if requested by model
-        if (functionCalls && functionCalls.length > 0) {
+        // Execute all requested function calls and echo back the exact modelContent (with thoughtSignature)
+        if (functionCalls.length > 0 && modelContent?.parts?.length) {
+          const functionResponseParts: any[] = [];
+          const executedSummaries: string[] = [];
+
           for (const fc of functionCalls) {
+            if (currentController.signal.aborted) return;
             const tool = VIXORA_AGENT_TOOLS.find(t => t.name === fc.name);
             if (tool) {
               const toolResult = await tool.execute(fc.args, chatContext);
+              if (currentController.signal.aborted) return;
               actionBadgeText = `⚡ ${toolResult.message}`;
               if (toolResult.data?.imageUrl) {
                 generatedImageUrl = toolResult.data.imageUrl;
@@ -1963,60 +2215,79 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
               if (toolResult.data?.codingResult) {
                 createdCodingResult = toolResult.data.codingResult;
               }
+              if (fc.name === 'createTeacherNgoziLessonVideo' && toolResult.success) {
+                createdNgoziLesson = true;
+                targetNavTab = 'ngozi-lab';
+              }
               if (fc.name === 'navigateToTab' && fc.args?.tab) {
                 targetNavTab = String(fc.args.tab);
               }
+              executedSummaries.push(`${fc.name}: ${toolResult.message}`);
+              functionResponseParts.push({
+                functionResponse: {
+                  ...(fc.id ? { id: fc.id } : {}),
+                  name: fc.name,
+                  response: { result: toolResult.message }
+                }
+              });
+            } else {
+              functionResponseParts.push({
+                functionResponse: {
+                  ...(fc.id ? { id: fc.id } : {}),
+                  name: fc.name,
+                  response: { error: `Tool "${fc.name}" is not available.` }
+                }
+              });
+            }
+          }
 
-              try {
-                const secondPassTurns = [
-                  ...historyTurns,
-                  {
-                    role: 'model',
-                    parts: [{ functionCall: { name: fc.name, args: fc.args } }]
-                  },
-                  {
-                    role: 'user',
-                    parts: [
-                      {
-                        functionResponse: {
-                          name: fc.name,
-                          response: { result: toolResult.message }
-                        }
-                      }
-                    ]
+          if (functionResponseParts.length > 0 && !currentController.signal.aborted) {
+            try {
+              const secondPassTurns = [
+                ...historyTurns,
+                modelContent,
+                {
+                  role: 'user',
+                  parts: functionResponseParts
+                }
+              ];
+
+              const secondApiRes = await fetch('/api/gemini/generate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: currentController.signal,
+                body: JSON.stringify({
+                  model: 'gemini-3.1-flash-lite',
+                  contents: secondPassTurns,
+                  config: {
+                    systemInstruction,
+                    tools: agentToolsConfig
                   }
-                ];
-
-                const secondApiRes = await fetch('/api/gemini/generate', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    model: 'gemini-3.1-flash-lite',
-                    contents: secondPassTurns,
-                    config: { systemInstruction }
-                  })
-                });
-                const secondData = await secondApiRes.json();
-                if (secondApiRes.ok && secondData.text) {
-                  responseText = secondData.text;
-                } else if (!responseText) {
-                  responseText = `No wahala! I have executed ${fc.name}: ${toolResult.message}`;
-                }
-              } catch (err) {
-                if (!responseText) {
-                  responseText = `No wahala! I have executed ${fc.name}: ${toolResult.message}`;
-                }
+                })
+              });
+              const secondData = await secondApiRes.json();
+              if (currentController.signal.aborted) return;
+              if (secondApiRes.ok && secondData.text) {
+                responseText = secondData.text;
+              } else if (!responseText && executedSummaries.length > 0) {
+                responseText = `No wahala! ${executedSummaries.join(' | ')}`;
+              }
+            } catch (err) {
+              if (currentController.signal.aborted) return;
+              if (!responseText && executedSummaries.length > 0) {
+                responseText = `No wahala! ${executedSummaries.join(' | ')}`;
               }
             }
           }
         }
       } catch (firstPassErr: any) {
-        console.warn('First pass chat model call fallback:', firstPassErr);
         if (currentController.signal.aborted) return;
+        console.warn('First pass chat model call fallback:', firstPassErr);
         try {
           const fallbackApiRes = await fetch('/api/gemini/generate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: currentController.signal,
             body: JSON.stringify({
               model: 'gemini-4-hydrogen',
               contents: historyTurns,
@@ -2024,12 +2295,14 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
             })
           });
           const fallbackData = await fallbackApiRes.json();
+          if (currentController.signal.aborted) return;
           if (fallbackApiRes.ok && fallbackData.text) {
             responseText = fallbackData.text;
           } else if (fallbackData?.error) {
             responseText = `Notice: ${fallbackData.error}`;
           }
         } catch (secondPassErr) {
+          if (currentController.signal.aborted) return;
           console.warn('Second pass fallback warning:', secondPassErr);
         }
       }
@@ -2056,13 +2329,59 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
             topic,
             aspectRatio: ratio,
             duration,
-            useWebSearchTrends: true
+            useWebSearchTrends: true,
+            signal: currentController.signal
           });
+          if (currentController.signal.aborted) return;
           createdVideoResult = videoRes;
-          actionBadgeText = `🎬 Video Created: ${topic}`;
-          responseText = `🎉 Oya! Your complete viral video for "${topic}" is freshly baked and ready!\n\nI researched high-retention hooks, formulated the full script, sourced HD stock footage for all ${videoRes.scenes.length} scene beats, and rendered neural narration with ${videoRes.voiceName || 'Kore'}. You can play the video, inspect scene clips, listen to the audio, or open it in the full studio below!`;
+          actionBadgeText = `🎬 Compiled Video Ready: ${topic}`;
+          responseText = `Your compiled video for "${topic}" is packaged and ready to watch right here!\n\n1. System & Pipeline Summary: Assembled ${videoRes.scenes.length} synchronized HD scenes, burned timed captions, and mixed ${videoRes.voiceName || 'Kore'} narration into a single playable MP4.\n2. Interactive Studio Controls: Use Export Video to render a 1080p downloadable master, Download for instant local saving, or Edit in Studio to fine-tune scenes in the timeline.`;
         } catch (agentErr: any) {
+          if (currentController.signal.aborted) return;
           console.warn("Direct agent video generation error:", agentErr);
+        }
+      }
+
+      // DIRECT TEACHER NGOZI VIDEO LAB AUTOMATION
+      if (!createdNgoziLesson && !createdVideoResult && isTeacherNgoziVideoIntent(fullPromptText)) {
+        const ngoziTool = VIXORA_AGENT_TOOLS.find(t => t.name === 'createTeacherNgoziLessonVideo');
+        if (ngoziTool) {
+          try {
+            const toolResult = await ngoziTool.execute({ topicOrScript: fullPromptText }, chatContext);
+            if (currentController.signal.aborted) return;
+            if (toolResult.success) {
+              createdNgoziLesson = true;
+              targetNavTab = 'ngozi-lab';
+              actionBadgeText = `⚡ ${toolResult.message}`;
+              if (!responseText || responseText.trim().length < 20) {
+                responseText = toolResult.message;
+              }
+            }
+          } catch (ngoziErr: any) {
+            if (currentController.signal.aborted) return;
+            console.warn('Direct Teacher Ngozi lesson build error:', ngoziErr);
+          }
+        }
+      }
+
+      // DIRECT IN-APP MINI APP AUTOMATION: Guarantee in-app mini app creation when requested cleanly
+      if (!createdCodingResult && !createdVideoResult && !createdNgoziLesson && isInAppMiniAppIntent(fullPromptText)) {
+        const miniAppTool = VIXORA_AGENT_TOOLS.find(t => t.name === 'createInAppMiniApp');
+        if (miniAppTool) {
+          try {
+            const toolResult = await miniAppTool.execute({ prompt: fullPromptText }, chatContext);
+            if (currentController.signal.aborted) return;
+            if (toolResult.success && toolResult.data?.codingResult) {
+              createdCodingResult = toolResult.data.codingResult;
+              actionBadgeText = `⚡ ${toolResult.message}`;
+              if (!responseText || responseText.trim().length < 20) {
+                responseText = `I built and installed "${toolResult.data.codingResult.title}" right inside your Vixora Mini Apps Studio (no GitHub used). You can try it directly below or click Open Mini App to launch it full-screen inside Vixora.`;
+              }
+            }
+          } catch (miniErr: any) {
+            if (currentController.signal.aborted) return;
+            console.warn("Direct mini app creation error:", miniErr);
+          }
         }
       }
 
@@ -2937,6 +3256,13 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
                         <ChatCodingResultCard
                           result={msg.codingResult}
                           onQuickPrompt={(p) => handleSendMessage(p)}
+                          onOpenMiniApp={(miniAppId) => {
+                            if (appContext.onOpenMiniApp) {
+                              appContext.onOpenMiniApp(miniAppId);
+                            } else {
+                              appContext.setActiveTab('mini-apps');
+                            }
+                          }}
                           onOpenFullPreview={(fullscreen = false) => {
                             setSelectedPreviewId(msg.id);
                             setIsDevPreviewOpen(true);
@@ -3088,8 +3414,38 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
                 </button>
               </div>
 
-              {/* TOOLS LIBRARY LINK */}
-              <div className="pt-1">
+              {/* MINI APPS STUDIO & TOOLS LIBRARY LINKS */}
+              <div className="pt-1 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsAddMenuOpen(false);
+                    appContext.setActiveTab('mini-apps');
+                  }}
+                  className={`w-full p-3 rounded-2xl border flex items-center justify-between text-left transition-all active:scale-95 group shadow-lg ${
+                    themeMode === 'light'
+                      ? 'bg-violet-50 hover:bg-violet-100 border-violet-200'
+                      : 'bg-gradient-to-r from-violet-500/15 to-indigo-500/15 hover:from-violet-500/25 hover:to-indigo-500/25 border-violet-500/30'
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 text-white flex items-center justify-center text-xs shrink-0 shadow-md">
+                      <i className="fa-solid fa-cubes"></i>
+                    </div>
+                    <div>
+                      <p
+                        className={`text-[11px] font-black group-hover:text-violet-500 transition-colors ${
+                          themeMode === 'light' ? 'text-slate-900' : 'text-white'
+                        }`}
+                      >
+                        Mini Apps Studio ({appContext.miniApps?.length || 0})
+                      </p>
+                      <p className="text-[8.5px] text-slate-400">Open &amp; build custom mini apps inside Vixora</p>
+                    </div>
+                  </div>
+                  <i className="fa-solid fa-arrow-right text-xs text-violet-500 group-hover:translate-x-1 transition-transform"></i>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => {
@@ -3114,7 +3470,7 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
                       >
                         Tools Library
                       </p>
-                      <p className="text-[8.5px] text-slate-400">Open full suite of 12 AI creation tools</p>
+                      <p className="text-[8.5px] text-slate-400">Open full suite of AI creation tools</p>
                     </div>
                   </div>
                   <i className="fa-solid fa-arrow-right text-xs text-emerald-500 group-hover:translate-x-1 transition-transform"></i>
@@ -3268,7 +3624,7 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
             className={
               isDevPreviewFullscreen
                 ? ''
-                : 'fixed inset-0 z-[260] lg:static lg:inset-auto lg:z-auto lg:flex-1 lg:h-full lg:min-w-0'
+                : 'absolute inset-0 z-[260] flex flex-col lg:static lg:inset-auto lg:z-auto lg:flex-1 lg:h-full lg:min-w-0'
             }
           >
             <LovableDeveloperPreview
@@ -3464,6 +3820,60 @@ You advise creators on voice selection (Kore Nigerian accent, Ngozi, Chidinma, A
                 >
                   Check Secret
                 </button>
+              </div>
+
+              {/* Vixora App Own Self-Repository Card */}
+              <div className="p-3.5 rounded-2xl border border-orange-500/35 bg-gradient-to-r from-orange-500/15 via-amber-500/10 to-slate-950/60 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase bg-orange-500 text-white">
+                      App Self-Repo
+                    </span>
+                    <a
+                      href={VIXORA_OWN_REPO_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-xs font-black text-orange-300 hover:underline font-mono truncate"
+                    >
+                      {VIXORA_OWN_REPO_FULL_NAME}
+                    </a>
+                  </div>
+                  <p className="text-[10.5px] text-slate-300 mt-0.5">
+                    Assigned home repository for automatic Vixora Studio updates, self-healing patches &amp; workspace sync
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsGitHubModalOpen(false);
+                      handleSendMessage(`Inspect the file tree of Vixora's own repository ${VIXORA_OWN_REPO_FULL_NAME}`);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold text-white cursor-pointer"
+                  >
+                    Inspect
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsGitHubModalOpen(false);
+                      setInputQuery(`Update Vixora repo ${VIXORA_OWN_REPO_FULL_NAME} to `);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-orange-500/25 hover:bg-orange-500/35 border border-orange-500/40 text-[10px] font-bold text-orange-200 cursor-pointer"
+                  >
+                    Update App
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsGitHubModalOpen(false);
+                      handleSendMessage(`Sync the latest Vixora Studio workspace to ${VIXORA_OWN_REPO_FULL_NAME}`);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-[10px] font-bold text-emerald-200 cursor-pointer"
+                  >
+                    Sync Workspace
+                  </button>
+                </div>
               </div>
 
               {/* Autonomous Engineering Quick Actions */}

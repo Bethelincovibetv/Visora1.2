@@ -839,3 +839,228 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     }, 60000);
   }
 }
+
+export interface CompileChatVideoParams {
+  topic: string;
+  script: string;
+  aspect_ratio?: 'vertical' | 'horizontal' | 'square';
+  duration?: string;
+  resolution?: '720p' | '1080p';
+  scenes?: Array<{ title?: string; thumbnail?: string; videoUrl?: string; duration?: number }>;
+  voiceoverDataUrl?: string;
+  voice?: string;
+}
+
+export async function compileAndExportChatVideo(params: CompileChatVideoParams): Promise<{
+  assetId: string;
+  filename: string;
+  videoUrl: string;
+  downloadUrl: string;
+  resolution: string;
+  durationSeconds: number;
+  sceneCount: number;
+}> {
+  const compileId = `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const tempDir = path.join('/tmp', `vixora_compile_${compileId}`);
+  const assetDir = path.join('/tmp', 'vixora_assets');
+  fs.mkdirSync(tempDir, { recursive: true });
+  fs.mkdirSync(assetDir, { recursive: true });
+
+  try {
+    const ratio = params.aspect_ratio === 'horizontal' ? 'horizontal' : params.aspect_ratio === 'square' ? 'square' : 'vertical';
+    const is1080 = params.resolution === '1080p';
+    const width = ratio === 'vertical' ? (is1080 ? 1080 : 720) : ratio === 'square' ? (is1080 ? 1080 : 720) : (is1080 ? 1920 : 1280);
+    const height = ratio === 'vertical' ? (is1080 ? 1920 : 1280) : ratio === 'square' ? (is1080 ? 1080 : 720) : (is1080 ? 1080 : 720);
+
+    const parsedDur = parseInt(String(params.duration || '30').replace(/\D/g, ''), 10);
+    const fallbackSeconds = Number.isFinite(parsedDur) && parsedDur >= 5 ? Math.min(parsedDur, 60) : 25;
+
+    // 1. Decode or synthesize audio track
+    const audioWavPath = path.join(tempDir, 'audio.wav');
+    let hasVoiceover = false;
+    let totalDuration = fallbackSeconds;
+
+    if (params.voiceoverDataUrl && params.voiceoverDataUrl.includes('base64,')) {
+      try {
+        const [meta, b64] = params.voiceoverDataUrl.split('base64,');
+        const ext = meta.includes('wav') ? 'wav' : meta.includes('ogg') ? 'ogg' : 'mp3';
+        const rawAudioPath = path.join(tempDir, `raw_voice.${ext}`);
+        fs.writeFileSync(rawAudioPath, Buffer.from(b64, 'base64'));
+        await execCommand(`ffmpeg -y -i "${rawAudioPath}" -ar 44100 -ac 2 "${audioWavPath}"`);
+        if (fs.existsSync(audioWavPath) && fs.statSync(audioWavPath).size > 1000) {
+          hasVoiceover = true;
+          try {
+            const probe = await execCommand(`ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${audioWavPath}"`);
+            const probedDur = parseFloat(String(probe.stdout || '').trim());
+            if (Number.isFinite(probedDur) && probedDur >= 2) {
+              totalDuration = Math.min(Math.max(probedDur, 3), 90);
+            }
+          } catch {}
+        }
+      } catch {
+        hasVoiceover = false;
+      }
+    }
+
+    if (!hasVoiceover) {
+      await execCommand(`ffmpeg -y -f lavfi -i "anullsrc=r=44100:cl=stereo" -t ${totalDuration} "${audioWavPath}"`);
+    }
+
+    // 2. Build ASS timed captions from script
+    const cleanScript = (params.script || params.topic || 'Vixora Studio Video').replace(/[*_#]/g, '').trim();
+    const sentences = cleanScript
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map(s => s.trim())
+      .filter(s => s.length > 2);
+    const captionSentences = sentences.length > 0 ? sentences : [params.topic || 'Vixora Studio Video'];
+
+    const formatAssTime = (sec: number) => {
+      const hrs = Math.floor(sec / 3600);
+      const mins = Math.floor((sec % 3600) / 60);
+      const secs = Math.floor(sec % 60);
+      const cs = Math.floor((sec % 1) * 100);
+      return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+    };
+
+    const totalChars = captionSentences.reduce((sum, s) => sum + s.length, 0) || 1;
+    let assBody = '';
+    let elapsed = 0;
+    for (const sentence of captionSentences) {
+      const segDur = (sentence.length / totalChars) * totalDuration;
+      const start = elapsed;
+      const end = elapsed + segDur;
+      elapsed = end;
+      const safeText = sentence.replace(/[{}]/g, '');
+      assBody += `Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},CapCut,,0,0,0,,${safeText}\n`;
+    }
+
+    const assPath = path.join(tempDir, 'subtitles.ass');
+    const fontSize = ratio === 'vertical' ? (is1080 ? 52 : 36) : (is1080 ? 44 : 30);
+    const marginV = ratio === 'vertical' ? (is1080 ? 280 : 180) : (is1080 ? 110 : 75);
+    const assHeader = `[Script Info]
+Title: ${params.topic || 'Vixora Video'}
+ScriptType: v4.00+
+PlayResX: ${width}
+PlayResY: ${height}
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: CapCut,Arial,${fontSize},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,40,40,${marginV},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`;
+    fs.writeFileSync(assPath, assHeader + assBody, 'utf8');
+
+    // 3. Download up to 4 scene clips in parallel
+    const candidateUrls = (params.scenes || [])
+      .map(s => s.videoUrl)
+      .filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u))
+      .slice(0, 4);
+
+    if (candidateUrls.length === 0) {
+      candidateUrls.push(CURATED_STOCK_VIDEOS[0], CURATED_STOCK_VIDEOS[1]);
+    }
+
+    const downloadedClips = (
+      await Promise.all(
+        candidateUrls.map(async (url, idx) => {
+          const dest = path.join(tempDir, `scene_${idx}.mp4`);
+          try {
+            await downloadFile(url, dest);
+            if (fs.existsSync(dest) && fs.statSync(dest).size > 8000) {
+              return dest;
+            }
+          } catch {
+            return null;
+          }
+          return null;
+        })
+      )
+    ).filter((p): p is string => Boolean(p));
+
+    const outputPath = path.join(tempDir, `compiled_${compileId}.mp4`);
+    let compiledOk = false;
+
+    if (downloadedClips.length > 0) {
+      const segDur = Number((totalDuration / downloadedClips.length).toFixed(2));
+      const inputs = downloadedClips.map(p => `-stream_loop -1 -t ${segDur} -i "${p}"`).join(' ');
+      const filterParts = downloadedClips
+        .map(
+          (_, idx) =>
+            `[${idx}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=30,format=yuv420p[v${idx}]`
+        )
+        .join(';');
+      const concatInputs = downloadedClips.map((_, idx) => `[v${idx}]`).join('');
+      const audioIdx = downloadedClips.length;
+
+      try {
+        const cmd = `ffmpeg -y ${inputs} -i "${audioWavPath}" -filter_complex "${filterParts};${concatInputs}concat=n=${downloadedClips.length}:v=1:a=0[vcat];[vcat]ass=${assPath}[vout]" -map "[vout]" -map ${audioIdx}:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 128k -t ${totalDuration} -movflags +faststart "${outputPath}"`;
+        await execCommand(cmd);
+        if (fs.existsSync(outputPath) && fs.statSync(outputPath).size > 5000) {
+          compiledOk = true;
+        }
+      } catch {
+        try {
+          const cmdNoAss = `ffmpeg -y ${inputs} -i "${audioWavPath}" -filter_complex "${filterParts};${concatInputs}concat=n=${downloadedClips.length}:v=1:a=0[vout]" -map "[vout]" -map ${audioIdx}:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 128k -t ${totalDuration} -movflags +faststart "${outputPath}"`;
+          await execCommand(cmdNoAss);
+          if (fs.existsSync(outputPath) && fs.statSync(outputPath).size > 5000) {
+            compiledOk = true;
+          }
+        } catch {}
+      }
+    }
+
+    if (!compiledOk) {
+      try {
+        await execCommand(
+          `ffmpeg -y -f lavfi -i "color=c=#0f172a:s=${width}x${height}:d=${totalDuration},format=yuv420p" -i "${audioWavPath}" -vf "ass=${assPath}" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 128k -shortest -movflags +faststart "${outputPath}"`
+        );
+      } catch {
+        await execCommand(
+          `ffmpeg -y -f lavfi -i "color=c=#0f172a:s=${width}x${height}:d=${totalDuration},format=yuv420p" -i "${audioWavPath}" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 128k -shortest -movflags +faststart "${outputPath}"`
+        );
+      }
+    }
+
+    const assetId = `asset_${compileId}`;
+    const filename = `${assetId}.mp4`;
+    const persistedPath = path.join(assetDir, filename);
+    fs.copyFileSync(outputPath, persistedPath);
+
+    const videoUrl = `/api/public/v1/assets/download/${filename}`;
+    const downloadUrl = `/api/public/v1/assets/download/${filename}?download=1`;
+
+    registerServerAsset({
+      id: assetId,
+      project_id: compileId,
+      name: params.topic || 'Compiled Studio Video',
+      type: 'video',
+      url: videoUrl,
+      format: 'mp4',
+      duration: `${Math.round(totalDuration)}s`,
+      resolution: params.resolution || '720p',
+      metadata: {
+        aspect_ratio: ratio,
+        scene_count: Math.max(1, downloadedClips.length),
+        compiled_chat_video: true,
+      },
+    });
+
+    return {
+      assetId,
+      filename,
+      videoUrl,
+      downloadUrl,
+      resolution: params.resolution || '720p',
+      durationSeconds: Math.round(totalDuration),
+      sceneCount: Math.max(1, downloadedClips.length),
+    };
+  } finally {
+    try {
+      if (fs.existsSync(tempDir)) {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    } catch {}
+  }
+}
