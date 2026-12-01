@@ -28,6 +28,7 @@ export function getGemini(): GoogleGenAI {
     const key = process.env.GEMINI_API_KEY || process.env.API_KEY || '';
     geminiClient = new GoogleGenAI({ 
       apiKey: key,
+      apiVersion: 'v1beta',
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
     });
   }
@@ -37,7 +38,7 @@ export function getGemini(): GoogleGenAI {
 export function buildResilientModelList(requestedModel?: string): string[] {
   const m = (requestedModel || '').trim();
   if (m.includes('tts')) {
-    return Array.from(new Set([m, 'gemini-3.8-flash-lite-tts', 'gemini-3.1-flash-tts-preview']));
+    return Array.from(new Set([m, 'gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']));
   }
   if (m.includes('image') || m.includes('live') || m.includes('omni') || m.includes('transcribe')) {
     return [m];

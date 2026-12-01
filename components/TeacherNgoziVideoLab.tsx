@@ -3,6 +3,8 @@ import {
   NGOZI_ANIMATION_THEMES,
   NGOZI_BRAND_NAME,
   NGOZI_BRAND_TAGLINE,
+  NGOZI_DEFAULT_SECTIONS,
+  NGOZI_DURATION_SPECS,
   NGOZI_MOTION_PRESETS,
   NGOZI_TEACHER_VOICES,
   NgoziAccuracyIssue,
@@ -12,11 +14,19 @@ import {
   NgoziLineType,
   NgoziMotionPreset,
   NgoziSfxType,
+  NgoziTargetMinutes,
   STARTER_LESSONS,
+  alignSceneWithNarration,
+  calibratePausesToTargetDuration,
   computeRealTimeline,
   decodeAudioBase64ToBuffer,
+  ensureLessonMeetsTargetDuration,
   generateLessonScriptWithGemini,
+  getDurationMatchStatus,
+  getSectionBreakdown,
   inferAnimationThemeFromText,
+  inferSectionForLine,
+  isPhonicsTopicOrScript,
   loadNgoziWorkspaceState,
   saveNgoziWorkspaceState,
   splitScriptWithGemini,
@@ -32,6 +42,7 @@ interface TeacherNgoziVideoLabProps {
     title: string;
     rawScript?: string;
     animationTheme?: NgoziAnimationTheme;
+    targetMinutes?: NgoziTargetMinutes;
     lines: NgoziLessonLine[];
     voiceName?: string;
     createdAt: string;
@@ -55,25 +66,45 @@ interface ExportVerificationReport {
 }
 
 const QUICK_AI_TOPICS: Array<{ label: string; prompt: string; theme: NgoziAnimationTheme }> = [
-  { label: 'Counting 1 to 5', prompt: 'Counting numbers 1 to 5 with apples and garden friends', theme: 'counting_garden' },
+  { label: 'Hero & Good Friend', prompt: 'How to be a hero and a good friend who helps, shares, and says kind words', theme: 'rainbow_colors' },
+  { label: 'Vehicles (Car, Ship, Train)', prompt: 'Vehicles and transportation adventure with a car, ship, train, and airplane', theme: 'phonics_classroom' },
+  { label: 'Counting 1 to 5', prompt: 'Counting 2 apples, 3 cars, 4 trees, and 5 stars in the garden', theme: 'counting_garden' },
   { label: 'Space & Planets', prompt: 'Exploring planets, Earth, Mars, and rockets in space', theme: 'space_galaxy' },
   { label: 'Rainbow Colors', prompt: 'Learning red, yellow, blue, green and rainbow colors', theme: 'rainbow_colors' },
   { label: '2D Shapes', prompt: 'Learning circle, square, triangle, and star shapes', theme: 'shapes_world' },
-  { label: 'Ocean Friends', prompt: 'Meet ocean friends whale, fish, and dolphins under the sea', theme: 'ocean_adventure' },
-  { label: 'Safari Animals', prompt: 'Sunny animal safari with lion, frog, and duck', theme: 'animal_safari' },
+  { label: 'Ocean Friends', prompt: 'Meet ocean friends whale, fish, and sailing ship on the sea', theme: 'ocean_adventure' },
+  { label: 'Safari Animals', prompt: 'Sunny animal safari with elephant, lion, bird, and butterfly', theme: 'animal_safari' },
   { label: 'Letter H & /h/', prompt: 'Phonics adventure learning Letter H, pure sound /h/, Hat and House', theme: 'phonics_classroom' }
 ];
+
+function deriveTitleFromScript(script: string): string {
+  const firstLine = script
+    .split(/\n+/)
+    .map(s => s.trim())
+    .find(Boolean) || '';
+  if (!firstLine) return "Teacher Ngozi's Lesson";
+  const cleaned = firstLine
+    .replace(/^(hello little learners!|welcome to teacher ngozi's little learners!)/i, '')
+    .trim();
+  const candidate = (cleaned || firstLine).replace(/[.!?]+$/, '').trim();
+  return candidate.length > 52 ? `${candidate.slice(0, 49).trim()}...` : candidate || "Teacher Ngozi's Lesson";
+}
 
 const buildStarterLines = (starterId: string): NgoziLessonLine[] => {
   const starter = STARTER_LESSONS.find(s => s.id === starterId) || STARTER_LESSONS[0];
   const theme = inferAnimationThemeFromText(`${starter.title} ${starter.rawScript}`);
-  return starter.lines.map(l => ({
-    ...l,
-    animationTheme: l.animationTheme || theme,
-    motionPreset: l.motionPreset || '3d_flip_pop',
-    realDurationSec: null,
-    audioSource: 'none'
-  }));
+  return starter.lines.map((l, idx) => {
+    const sec = inferSectionForLine(l.type, idx, starter.lines.length);
+    return {
+      ...l,
+      sectionNumber: l.sectionNumber || sec.sectionNumber,
+      sectionTitle: l.sectionTitle || sec.sectionTitle,
+      animationTheme: l.animationTheme || theme,
+      motionPreset: l.motionPreset || '3d_flip_pop',
+      realDurationSec: null,
+      audioSource: 'none'
+    };
+  });
 };
 
 function pickSupportedRecorderMime(): { mimeType: string; extension: 'mp4' | 'webm' } {
@@ -108,6 +139,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
   const [rawScript, setRawScript] = useState<string>(STARTER_LESSONS[0].rawScript);
   const [lines, setLines] = useState<NgoziLessonLine[]>(() => buildStarterLines(STARTER_LESSONS[0].id));
   const [selectedTheme, setSelectedTheme] = useState<NgoziAnimationTheme>('phonics_classroom');
+  const [targetMinutes, setTargetMinutes] = useState<NgoziTargetMinutes>(1);
   const [aiTopicInput, setAiTopicInput] = useState<string>('');
   const [isWritingAiScript, setIsWritingAiScript] = useState<boolean>(false);
   const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16'>('16:9');
@@ -142,6 +174,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
   const [exportedVideoUrl, setExportedVideoUrl] = useState<string | null>(null);
   const [verificationReport, setVerificationReport] = useState<ExportVerificationReport | null>(null);
   const [activeLineSection, setActiveLineSection] = useState<'script' | 'scenes' | 'audio'>('script');
+  const [hasUnsyncedScriptEdit, setHasUnsyncedScriptEdit] = useState<boolean>(false);
 
   // AudioBuffer cache keyed by line.id
   const lineAudioBuffersRef = useRef<Map<string, AudioBuffer>>(new Map());
@@ -149,6 +182,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
   const rafRef = useRef<number | null>(null);
   const playbackStartPerfRef = useRef<number>(0);
   const playbackStartTimelineRef = useRef<number>(0);
+  const lastPreviewSpokenSegRef = useRef<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const musicInputRef = useRef<HTMLInputElement | null>(null);
@@ -174,6 +208,17 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
 
   // Compute Timeline strictly from real measured clip durations
   const timeline = useMemo(() => computeRealTimeline(lines), [lines]);
+  const durationMatch = useMemo(
+    () => getDurationMatchStatus(timeline.totalDurationSec, targetMinutes),
+    [timeline.totalDurationSec, targetMinutes]
+  );
+  const sectionBreakdown = useMemo(() => getSectionBreakdown(lines, timeline), [lines, timeline]);
+  const activeSegment = useMemo(
+    () =>
+      timeline.segments.find(s => currentTime >= s.startSec && currentTime < s.endSec) ||
+      timeline.segments[0],
+    [timeline, currentTime]
+  );
 
   // Run Phonics / Spelling / Readiness Checker
   const accuracyIssues: NgoziAccuracyIssue[] = useMemo(
@@ -195,19 +240,35 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
             lessonTitle: string;
             rawScript: string;
             selectedTheme?: NgoziAnimationTheme;
+            targetMinutes?: NgoziTargetMinutes;
             lines: NgoziLessonLine[];
             aspectRatio?: '16:9' | '9:16';
             musicVolume?: number;
           }>('latest_lesson_project');
           if (mounted && savedProject && Array.isArray(savedProject.lines) && savedProject.lines.length > 0) {
-            setLessonTitle(savedProject.lessonTitle || STARTER_LESSONS[0].title);
-            setRawScript(savedProject.rawScript || '');
-            setLines(savedProject.lines);
+            const restoredTitle = savedProject.lessonTitle || STARTER_LESSONS[0].title;
+            const restoredScript = savedProject.rawScript || '';
+            const contextStr = `${restoredTitle} ${restoredScript}`;
+            const isPhonics = isPhonicsTopicOrScript(contextStr);
+            const cleanedLines = savedProject.lines.map(l => {
+              const aligned = alignSceneWithNarration(l, contextStr, isPhonics);
+              if (aligned.ttsError && (aligned.ttsError.trim().startsWith('{') || aligned.ttsError.length > 180)) {
+                return { ...aligned, ttsError: undefined };
+              }
+              return aligned;
+            });
+            setLessonTitle(restoredTitle);
+            setRawScript(restoredScript);
+            setLines(cleanedLines);
+            setHasUnsyncedScriptEdit(false);
             const restoredTheme =
               savedProject.selectedTheme ||
-              savedProject.lines[0]?.animationTheme ||
-              inferAnimationThemeFromText(`${savedProject.lessonTitle || ''} ${savedProject.rawScript || ''}`);
+              cleanedLines[0]?.animationTheme ||
+              inferAnimationThemeFromText(contextStr);
             setSelectedTheme(restoredTheme);
+            if (savedProject.targetMinutes === 1 || savedProject.targetMinutes === 2 || savedProject.targetMinutes === 3) {
+              setTargetMinutes(savedProject.targetMinutes);
+            }
             if (savedProject.aspectRatio) setAspectRatio(savedProject.aspectRatio);
             if (typeof savedProject.musicVolume === 'number') {
               setMusicVolume(ngoziAudioEngine.clampMusicVolume(savedProject.musicVolume));
@@ -249,6 +310,9 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
     stopPlayback();
     setLessonTitle(pendingAgentLesson.title || 'Teacher Ngozi Lesson');
     if (pendingAgentLesson.rawScript) setRawScript(pendingAgentLesson.rawScript);
+    if (pendingAgentLesson.targetMinutes === 1 || pendingAgentLesson.targetMinutes === 2 || pendingAgentLesson.targetMinutes === 3) {
+      setTargetMinutes(pendingAgentLesson.targetMinutes);
+    }
     const themeFromLesson =
       pendingAgentLesson.animationTheme ||
       pendingAgentLesson.lines[0]?.animationTheme ||
@@ -256,6 +320,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
     setSelectedTheme(themeFromLesson);
     lineAudioBuffersRef.current.clear();
     setLines(pendingAgentLesson.lines);
+    setHasUnsyncedScriptEdit(false);
     setCurrentTime(0);
     setExportedVideoUrl(null);
     setVerificationReport(null);
@@ -282,13 +347,14 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
         lessonTitle,
         rawScript,
         selectedTheme,
+        targetMinutes,
         lines,
         aspectRatio,
         musicVolume
       });
     }, 500);
     return () => clearTimeout(timer);
-  }, [lessonTitle, rawScript, selectedTheme, lines, aspectRatio, musicVolume]);
+  }, [lessonTitle, rawScript, selectedTheme, targetMinutes, lines, aspectRatio, musicVolume]);
 
   // Render canvas frame whenever state or time changes
   useEffect(() => {
@@ -307,11 +373,35 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
   const stopPlayback = () => {
     playbackHandleRef.current?.stop();
     playbackHandleRef.current = null;
+    lastPreviewSpokenSegRef.current = null;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
+    }
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
     setIsPlaying(false);
+  };
+
+  const speakPreviewFallbackLine = (spokenText: string) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const clean = String(spokenText || '').replace(/\/([a-z]{1,2})\//gi, '$1').trim();
+    if (!clean) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(clean);
+      utter.rate = 0.96;
+      utter.pitch = 1.06;
+      const voices = window.speechSynthesis.getVoices();
+      const preferred = voices.find(v =>
+        /en/i.test(v.lang) && /female|samantha|victoria|karen|zira|google.*female|aria|jenny/i.test(v.name)
+      ) || voices.find(v => /en/i.test(v.lang));
+      if (preferred) utter.voice = preferred;
+      window.speechSynthesis.speak(utter);
+    } catch {}
   };
 
   useEffect(() => {
@@ -354,6 +444,16 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
         stopPlayback();
         return;
       }
+
+      // Speak unvoiced scenes via browser SpeechSynthesis during live preview only
+      const seg = timeline.segments.find(s => nextTime >= s.startSec && nextTime < s.endSec);
+      if (seg && lastPreviewSpokenSegRef.current !== seg.lineId) {
+        lastPreviewSpokenSegRef.current = seg.lineId;
+        if (!lineAudioBuffersRef.current.has(seg.lineId) && nextTime < seg.audioEndSec) {
+          speakPreviewFallbackLine(seg.line.narrationText);
+        }
+      }
+
       setCurrentTime(nextTime);
       rafRef.current = requestAnimationFrame(tick);
     };
@@ -391,28 +491,32 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
     setVerificationReport(null);
   };
 
-  // Autonomous AI Script & Animation Generator (when user doesn't have a script)
-  const handleAiGenerateScriptAndAnimations = async (topicOverride?: string) => {
+  // Autonomous AI Script & Animation Generator (scaled to 1, 2, or 3 minutes across 4 teaching sections)
+  const handleAiGenerateScriptAndAnimations = async (topicOverride?: string, minutesOverride?: NgoziTargetMinutes) => {
     stopPlayback();
     setIsWritingAiScript(true);
     setTtsStatusNote(null);
+    const mins = minutesOverride ?? targetMinutes;
     const promptToUse = (topicOverride ?? aiTopicInput).trim();
     try {
-      const result = await generateLessonScriptWithGemini(promptToUse);
+      const result = await generateLessonScriptWithGemini(promptToUse, mins);
       if (result.lines.length > 0) {
         lineAudioBuffersRef.current.clear();
         setLessonTitle(result.title);
         setRawScript(result.rawScript);
         setSelectedTheme(result.animationTheme);
+        setTargetMinutes(mins);
         setLines(result.lines);
+        setHasUnsyncedScriptEdit(false);
         setCurrentTime(0);
         setExportedVideoUrl(null);
         setVerificationReport(null);
         setActiveLineSection('scenes');
+        const estDur = computeRealTimeline(result.lines).totalDurationSec;
         const themeLabel =
           NGOZI_ANIMATION_THEMES.find(t => t.id === result.animationTheme)?.label || result.animationTheme;
         setTtsStatusNote(
-          `AI wrote a ${result.lines.length}-scene lesson script ("${result.title}") and set the "${themeLabel}" 3D animation world! Next, tap "Generate All Voices".`
+          `AI built a ${mins}-minute (${estDur.toFixed(1)}s est.) multi-section lesson ("${result.title}", ${result.lines.length} scenes) in "${themeLabel}"! Next, tap "Generate All Voices".`
         );
       }
     } finally {
@@ -420,26 +524,41 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
     }
   };
 
-  // Split Lesson Script via Gemini (also selects topic-matched theme & motions)
-  const handleSplitScript = async () => {
-    if (!rawScript.trim()) return;
+  // Split Lesson Script via Gemini (scaled to selected 1 / 2 / 3 min target & 4 structured sections)
+  const handleSplitScript = async (minutesOverride?: NgoziTargetMinutes) => {
+    const mins = minutesOverride ?? targetMinutes;
+    const sourceText = rawScript.trim() || lines.map(l => l.narrationText).join('\n');
+    if (!sourceText) return;
     stopPlayback();
     setIsSplittingScript(true);
     setTtsStatusNote(null);
     try {
-      const newLines = await splitScriptWithGemini(rawScript, lessonTitle);
+      // Prevent a leftover starter title (e.g. "Letter H & /h/ Phonics Adventure") from poisoning a new script!
+      const matchingStarter = STARTER_LESSONS.find(s => s.title === lessonTitle);
+      const isStaleStarterTitle =
+        Boolean(matchingStarter) &&
+        matchingStarter!.rawScript.trim().slice(0, 60).toLowerCase() !== sourceText.slice(0, 60).toLowerCase();
+      const effectiveTitle = isStaleStarterTitle || !lessonTitle.trim() ? deriveTitleFromScript(sourceText) : lessonTitle.trim();
+      if (effectiveTitle !== lessonTitle) {
+        setLessonTitle(effectiveTitle);
+      }
+
+      const newLines = await splitScriptWithGemini(sourceText, effectiveTitle, mins);
       if (newLines.length > 0) {
         lineAudioBuffersRef.current.clear();
-        const detectedTheme = newLines[0].animationTheme || inferAnimationThemeFromText(`${lessonTitle} ${rawScript}`);
+        const detectedTheme = newLines[0].animationTheme || inferAnimationThemeFromText(`${effectiveTitle} ${sourceText}`);
         setSelectedTheme(detectedTheme);
+        setRawScript(newLines.map(l => l.narrationText).join('\n'));
         setLines(newLines);
+        setHasUnsyncedScriptEdit(false);
         setCurrentTime(0);
         setExportedVideoUrl(null);
         setVerificationReport(null);
         setActiveLineSection('scenes');
+        const estDur = computeRealTimeline(newLines).totalDurationSec;
         const themeLabel = NGOZI_ANIMATION_THEMES.find(t => t.id === detectedTheme)?.label || detectedTheme;
         setTtsStatusNote(
-          `Split lesson into ${newLines.length} scenes with "${themeLabel}" 3D animations! Now generate voice clips to measure exact durations.`
+          `Structured lesson into 4 teaching sections (${newLines.length} scenes, ~${estDur.toFixed(1)}s toward ${mins}m target) with "${themeLabel}" animations!`
         );
       }
     } finally {
@@ -447,8 +566,29 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
     }
   };
 
+  // Calibrate or expand existing scenes toward 1 / 2 / 3 min target without wiping measured audio
+  const handleCalibrateToTargetDuration = () => {
+    stopPlayback();
+    if (timeline.totalDurationSec < targetMinutes * 60 * 0.85) {
+      const expanded = ensureLessonMeetsTargetDuration(lines, lessonTitle || aiTopicInput, targetMinutes, selectedTheme);
+      setLines(expanded);
+      setRawScript(expanded.map(l => l.narrationText).join('\n'));
+      setHasUnsyncedScriptEdit(false);
+      setTtsStatusNote(`Expanded lesson across structured sections to reach ~${targetMinutes} min (${targetMinutes * 60}s).`);
+    } else {
+      const balanced = calibratePausesToTargetDuration(lines, targetMinutes);
+      setLines(balanced);
+      setHasUnsyncedScriptEdit(false);
+      setTtsStatusNote(`Calibrated scene pacing toward ${targetMinutes} min (${targetMinutes * 60}s) while keeping 3s question pauses.`);
+    }
+    setExportedVideoUrl(null);
+    setVerificationReport(null);
+  };
+
   // Generate Single Line Voice Clip & Measure Real Duration
-  const handleGenerateLineVoice = async (line: NgoziLessonLine): Promise<boolean> => {
+  const handleGenerateLineVoice = async (
+    line: NgoziLessonLine
+  ): Promise<{ ok: boolean; errorCode?: 'quota' | 'config' | 'network'; error?: string }> => {
     setSynthesizingLineId(line.id);
     setTtsStatusNote(null);
     const res = await synthesizeNgoziLineVoice(
@@ -459,9 +599,17 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
     setSynthesizingLineId(null);
 
     if (res.ok === false) {
-      setLines(prev => prev.map(l => (l.id === line.id ? { ...l, ttsError: res.error } : l)));
-      setTtsStatusNote(`Voice generation failed on Scene ${line.sceneIndex}: ${res.error}`);
-      return false;
+      if (res.errorCode === 'quota') {
+        // Clear stale per-card errors so 429 quota shows one clean banner instead of spamming every card
+        setLines(prev => prev.map(l => (l.ttsError ? { ...l, ttsError: undefined } : l)));
+        setTtsStatusNote(
+          `${res.error} You can still use "Play 3D Preview" (Browser Speech Preview), or upload WAV/MP3 voice clips per scene before exporting.`
+        );
+      } else {
+        setLines(prev => prev.map(l => (l.id === line.id ? { ...l, ttsError: res.error } : l)));
+        setTtsStatusNote(`Voice generation issue on Scene ${line.sceneIndex}: ${res.error}`);
+      }
+      return { ok: false, errorCode: res.errorCode, error: res.error };
     } else {
       lineAudioBuffersRef.current.set(line.id, res.audioBuffer);
       setLines(prev =>
@@ -481,7 +629,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
       );
       setExportedVideoUrl(null);
       setVerificationReport(null);
-      return true;
+      return { ok: true };
     }
   };
 
@@ -493,9 +641,19 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
     let successCount = 0;
 
     for (const line of lines) {
-      const ok = await handleGenerateLineVoice(line);
-      if (ok) successCount += 1;
-      else break;
+      const res = await handleGenerateLineVoice(line);
+      if (res.ok) {
+        successCount += 1;
+      } else {
+        if (res.errorCode === 'quota') {
+          setTtsStatusNote(
+            successCount > 0
+              ? `Voiced ${successCount}/${lines.length} clips before Gemini TTS quota (429) was reached. Use Browser Speech Preview or upload WAV/MP3 clips for the remaining scenes.`
+              : `Gemini TTS free-tier quota (429) reached. Use "Play 3D Preview" for Browser Speech Preview, or upload WAV/MP3 voice clips per scene before rendering.`
+          );
+        }
+        break;
+      }
     }
 
     setIsGeneratingAllVoices(false);
@@ -569,12 +727,28 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
   };
 
   const updateLine = (lineId: string, patch: Partial<NgoziLessonLine>) => {
+    const isPhonics = isPhonicsTopicOrScript(`${lessonTitle} ${rawScript}`);
     setLines(prev =>
       prev.map(l => {
         if (l.id !== lineId) return l;
-        const updated = { ...l, ...patch };
+        let updated: NgoziLessonLine = { ...l, ...patch };
         if (patch.type === 'question' && updated.pauseAfterSec < 3) {
           updated.pauseAfterSec = 3;
+        }
+        if (typeof patch.narrationText === 'string') {
+          updated.ttsError = undefined;
+          if (patch.ttsInputText === undefined) {
+            updated.ttsInputText = patch.narrationText;
+          }
+          // Re-align prop, exampleWord, badge, and phonics fields when spoken narration changes
+          const manualFieldProvided =
+            patch.visualProp !== undefined ||
+            patch.exampleWord !== undefined ||
+            patch.targetLetter !== undefined ||
+            patch.phonicsSound !== undefined;
+          if (!manualFieldProvided) {
+            updated = alignSceneWithNarration(updated, `${lessonTitle} ${patch.narrationText}`, isPhonics);
+          }
         }
         return updated;
       })
@@ -585,26 +759,33 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
 
   const addSceneLine = () => {
     const nextIdx = lines.length + 1;
-    const newLine: NgoziLessonLine = {
+    const isPhonics = isPhonicsTopicOrScript(`${lessonTitle} ${rawScript}`);
+    const sec = inferSectionForLine('practice', nextIdx - 1, nextIdx);
+    const defaultNarration = isPhonics
+      ? 'B is for Ball! Say /b/... Ball!'
+      : `Let us practice "${lessonTitle || "Teacher Ngozi's lesson"}" together with a bright smiling star!`;
+    const baseLine: NgoziLessonLine = {
       id: `line_${Date.now()}`,
       sceneIndex: nextIdx,
-      type: 'letter_sound',
-      narrationText: 'B is for Ball! Say /b/... Ball!',
-      ttsInputText: 'B is for Ball! Say b... Ball!',
-      targetLetter: 'B',
-      phonicsSound: '/b/',
-      exampleWord: 'Ball',
-      highlightFirstLetter: true,
+      sectionNumber: sec.sectionNumber,
+      sectionTitle: sec.sectionTitle,
+      type: isPhonics ? 'letter_sound' : 'practice',
+      narrationText: defaultNarration,
+      ttsInputText: isPhonics ? 'B is for Ball! Say b... Ball!' : defaultNarration,
+      targetLetter: isPhonics ? 'B' : undefined,
+      phonicsSound: isPhonics ? '/b/' : undefined,
+      exampleWord: isPhonics ? 'Ball' : undefined,
+      highlightFirstLetter: isPhonics,
       sfx: 'pop',
       pauseAfterSec: 0,
       cameraMove: 'bounce',
       animationTheme: selectedTheme,
       motionPreset: '3d_flip_pop',
-      visualProp: 'ball',
+      visualProp: isPhonics ? 'ball' : 'star',
       realDurationSec: null,
       audioSource: 'none'
     };
-    setLines(prev => [...prev, newLine]);
+    setLines(prev => [...prev, alignSceneWithNarration(baseLine, `${lessonTitle} ${rawScript}`, isPhonics)]);
   };
 
   const removeSceneLine = (lineId: string) => {
@@ -884,6 +1065,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
     setRawScript(starter.rawScript);
     setSelectedTheme(theme);
     setLines(buildStarterLines(starterId));
+    setHasUnsyncedScriptEdit(false);
     setCurrentTime(0);
     setExportedVideoUrl(null);
     setVerificationReport(null);
@@ -956,6 +1138,30 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
             className={`flex items-center p-1 rounded-xl border ${
               isLight ? 'bg-slate-100 border-slate-200' : 'bg-white/5 border-white/10'
             }`}
+            title="Target Lesson Duration"
+          >
+            {([1, 2, 3] as NgoziTargetMinutes[]).map(mins => (
+              <button
+                key={mins}
+                type="button"
+                onClick={() => setTargetMinutes(mins)}
+                className={`min-h-[36px] px-2.5 py-1.5 rounded-lg text-xs font-extrabold transition-all cursor-pointer ${
+                  targetMinutes === mins
+                    ? 'bg-amber-500 text-slate-950 shadow-sm'
+                    : isLight
+                    ? 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {mins} Min
+              </button>
+            ))}
+          </div>
+
+          <div
+            className={`flex items-center p-1 rounded-xl border ${
+              isLight ? 'bg-slate-100 border-slate-200' : 'bg-white/5 border-white/10'
+            }`}
           >
             {(['16:9', '9:16'] as const).map(ratio => (
               <button
@@ -991,8 +1197,10 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
       {ttsStatusNote && (
         <div
           className={`mt-4 px-4 py-3 rounded-2xl border-2 text-xs font-semibold flex items-center justify-between gap-3 ${
-            ttsStatusNote.toLowerCase().includes('failed') || ttsStatusNote.toLowerCase().includes('honesty check')
-              ? 'bg-rose-500/10 border-rose-500/30 text-rose-400'
+            ttsStatusNote.toLowerCase().includes('failed') ||
+            ttsStatusNote.toLowerCase().includes('honesty check') ||
+            ttsStatusNote.toLowerCase().includes('quota')
+              ? 'bg-amber-500/10 border-amber-500/35 text-amber-300'
               : 'bg-teal-500/10 border-teal-500/30 text-teal-400'
           }`}
         >
@@ -1009,11 +1217,16 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
         <div className="order-1 xl:order-2 xl:col-span-6 space-y-4">
           <div className={`p-3.5 sm:p-4 rounded-3xl space-y-3 ${cardSurface}`}>
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
                 <span className="font-black">
                   Live 3D Stage ({canvasWidth}×{canvasHeight})
                 </span>
+                {activeSegment && (
+                  <span className="px-2 py-0.5 rounded-lg bg-teal-600/90 text-white text-[10px] font-black">
+                    Section {activeSegment.line.sectionNumber || inferSectionForLine(activeSegment.line.type, activeSegment.index, timeline.totalLines).sectionNumber}: {activeSegment.line.sectionTitle || inferSectionForLine(activeSegment.line.type, activeSegment.index, timeline.totalLines).sectionTitle}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-3">
                 <label className="flex items-center gap-1.5 cursor-pointer font-bold min-h-[32px]">
@@ -1042,6 +1255,71 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
                     : 'w-full h-auto aspect-video'
                 }
               />
+            </div>
+
+            {/* LIVE 1 / 2 / 3 MINUTE DURATION METER */}
+            <div
+              className={`p-2.5 rounded-2xl border space-y-2 ${
+                isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/75 border-white/10'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-2 font-black">
+                  <i className="fa-solid fa-gauge-high text-amber-400"></i>
+                  <span>
+                    Duration Meter: {timeline.totalDurationSec.toFixed(1)}s / {durationMatch.targetSec}s ({targetMinutes} Min Target)
+                  </span>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-md font-extrabold ${
+                    durationMatch.status === 'on_target'
+                      ? 'bg-emerald-500/20 text-emerald-400'
+                      : durationMatch.status === 'under'
+                      ? 'bg-amber-500/20 text-amber-400'
+                      : 'bg-sky-500/20 text-sky-400'
+                  }`}
+                >
+                  {durationMatch.label} · {durationMatch.percentOfTarget}%
+                </span>
+              </div>
+              <div className="w-full h-2.5 rounded-full bg-slate-800/80 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    durationMatch.status === 'on_target'
+                      ? 'bg-emerald-500'
+                      : durationMatch.status === 'under'
+                      ? 'bg-amber-400'
+                      : 'bg-sky-400'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(4, durationMatch.percentOfTarget))}%` }}
+                />
+              </div>
+              {durationMatch.status !== 'on_target' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[10px] text-slate-400 font-semibold">
+                    {durationMatch.status === 'under'
+                      ? `Add more scenes/spoken lines or expand to hit ${targetMinutes}m (${durationMatch.targetSec}s).`
+                      : `Trim pauses or re-split to tighten toward ${targetMinutes}m (${durationMatch.targetSec}s).`}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSplitScript(targetMinutes)}
+                      disabled={isSplittingScript}
+                      className="min-h-[30px] px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[10px] font-black cursor-pointer"
+                    >
+                      {isSplittingScript ? 'Scaling...' : `AI Match ${targetMinutes}m`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCalibrateToTargetDuration}
+                      className="min-h-[30px] px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[10px] font-bold cursor-pointer"
+                    >
+                      Auto-Calibrate
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Mobile-friendly Playback & Scrubber Controls */}
@@ -1111,7 +1389,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
                         if (isPlaying) startPlayback(seg.startSec);
                       }}
                       style={{ width: `${Math.max(6, pct)}%` }}
-                      title={`Scene ${seg.index + 1} (${seg.startSec.toFixed(2)}s - ${seg.endSec.toFixed(2)}s)`}
+                      title={`Section ${seg.line.sectionNumber || 1} · Scene ${seg.index + 1} (${seg.startSec.toFixed(2)}s - ${seg.endSec.toFixed(2)}s)`}
                       className={`h-full min-w-[36px] rounded-lg text-[10px] font-black truncate px-1 transition-colors cursor-pointer ${
                         active
                           ? 'bg-amber-400 text-slate-950 shadow'
@@ -1333,7 +1611,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
           {/* TAB 1: AUTONOMOUS AI SCRIPT WRITER + TOPIC ANIMATION WORLD + SCRIPT & PHONICS CHECK */}
           {activeLineSection === 'script' && (
             <div className="space-y-4">
-              {/* NO SCRIPT? AI WRITES SCRIPT + PICKS TOPIC ANIMATIONS AUTOMATICALLY */}
+              {/* NO SCRIPT? AI WRITES SCRIPT + PICKS TOPIC ANIMATIONS + SCALES TO 1 / 2 / 3 MIN */}
               <div
                 className={`p-4 rounded-3xl border-2 border-b-4 space-y-3 ${
                   isLight
@@ -1348,9 +1626,36 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
                       <span>No Script? Let AI Write It &amp; Animate It!</span>
                     </h3>
                     <p className={`text-xs mt-0.5 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                      Type any lesson topic (or leave blank for a surprise) — AI writes a full 5–6 scene script and builds matching 3D animations.
+                      Choose 1, 2, or 3 minutes and a topic — AI writes a 4-section lesson script scaled to hit your exact runtime with matching 3D objects!
                     </p>
                   </div>
+                </div>
+
+                {/* Target Duration Selector inside AI Script Card */}
+                <div className="grid grid-cols-3 gap-2">
+                  {([1, 2, 3] as NgoziTargetMinutes[]).map(mins => {
+                    const spec = NGOZI_DURATION_SPECS[mins];
+                    const active = targetMinutes === mins;
+                    return (
+                      <button
+                        key={mins}
+                        type="button"
+                        onClick={() => setTargetMinutes(mins)}
+                        className={`p-2 rounded-xl border-2 text-left transition-all cursor-pointer ${
+                          active
+                            ? 'bg-amber-500 border-amber-400 text-slate-950 shadow'
+                            : isLight
+                            ? 'bg-white border-amber-200 text-slate-700 hover:border-amber-400'
+                            : 'bg-slate-950/70 border-white/10 text-slate-200 hover:border-amber-400/40'
+                        }`}
+                      >
+                        <div className="text-xs font-black">{spec.label}</div>
+                        <div className={`text-[10px] font-bold ${active ? 'text-slate-900/80' : 'text-slate-400'}`}>
+                          {spec.sceneMin}–{spec.sceneMax} scenes · ~{spec.wordMin}w
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-2">
@@ -1358,7 +1663,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
                     type="text"
                     value={aiTopicInput}
                     onChange={e => setAiTopicInput(e.target.value)}
-                    placeholder="e.g. Counting 1 to 5, Planets in Space, Letter B, Colors..."
+                    placeholder="e.g. Car, Ship & Train; Counting 1 to 5; Planets in Space..."
                     className={`min-h-[44px] flex-1 px-3.5 py-2 rounded-xl border text-xs font-semibold ${inputSurface}`}
                   />
                   <button
@@ -1368,7 +1673,13 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
                     className="min-h-[44px] px-4 py-2 rounded-xl bg-gradient-to-b from-amber-400 to-orange-500 hover:from-amber-300 hover:to-orange-400 border-b-4 border-orange-700 active:translate-y-0.5 disabled:opacity-50 text-slate-950 text-xs font-black cursor-pointer flex items-center justify-center gap-2 shrink-0 shadow"
                   >
                     <i className={`fa-solid ${isWritingAiScript ? 'fa-spinner fa-spin' : 'fa-sparkles'}`}></i>
-                    <span>{isWritingAiScript ? 'AI Writing Script...' : aiTopicInput.trim() ? 'AI Write Script & Animate' : 'Surprise Me (AI Script)'}</span>
+                    <span>
+                      {isWritingAiScript
+                        ? `Writing ${targetMinutes}m Script...`
+                        : aiTopicInput.trim()
+                        ? `Generate ${targetMinutes}m Lesson`
+                        : `Surprise ${targetMinutes}m Lesson`}
+                    </span>
                   </button>
                 </div>
 
@@ -1381,7 +1692,7 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
                       disabled={isWritingAiScript}
                       onClick={() => {
                         setAiTopicInput(chip.prompt);
-                        handleAiGenerateScriptAndAnimations(chip.prompt);
+                        handleAiGenerateScriptAndAnimations(chip.prompt, targetMinutes);
                       }}
                       className={`min-h-[34px] px-2.5 py-1 rounded-xl border text-[11px] font-bold transition-all cursor-pointer ${
                         selectedTheme === chip.theme
@@ -1394,6 +1705,56 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
                       {chip.label}
                     </button>
                   ))}
+                </div>
+              </div>
+
+              {/* STRUCTURED TEACHING SECTIONS OUTLINE */}
+              <div className={`p-4 rounded-3xl space-y-2.5 ${cardSurface}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-black uppercase tracking-wider text-teal-400">
+                    Structured Teaching Sections ({sectionBreakdown.length})
+                  </label>
+                  <span className="text-[11px] text-slate-400 font-semibold">
+                    Click a section to jump to it on stage
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {sectionBreakdown.map(sec => {
+                    const isActive =
+                      activeSegment &&
+                      (activeSegment.line.sectionNumber ||
+                        inferSectionForLine(activeSegment.line.type, activeSegment.index, timeline.totalLines).sectionNumber) ===
+                        sec.sectionNumber;
+                    return (
+                      <button
+                        key={sec.sectionNumber}
+                        type="button"
+                        onClick={() => {
+                          setCurrentTime(sec.startSec);
+                          if (isPlaying) startPlayback(sec.startSec);
+                        }}
+                        className={`text-left p-2.5 rounded-2xl border-2 transition-all cursor-pointer ${
+                          isActive
+                            ? 'border-teal-500 bg-teal-500/15 shadow-sm'
+                            : isLight
+                            ? 'border-slate-200 bg-slate-50 hover:border-slate-300'
+                            : 'border-white/10 bg-slate-950/60 hover:border-white/25'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs font-black">
+                          <span className="truncate">
+                            Section {sec.sectionNumber}: {sec.sectionTitle}
+                          </span>
+                          <span className="text-[10px] font-mono text-amber-400 shrink-0">
+                            {sec.durationSec.toFixed(1)}s
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-0.5 font-semibold">
+                          {sec.sceneCount} scene{sec.sceneCount === 1 ? '' : 's'}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1447,12 +1808,12 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
                   </label>
                   <button
                     type="button"
-                    onClick={handleSplitScript}
+                    onClick={() => handleSplitScript(targetMinutes)}
                     disabled={isSplittingScript || !rawScript.trim()}
                     className="min-h-[40px] px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 border-b-2 border-teal-800 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer flex items-center gap-1.5"
                   >
                     <i className={`fa-solid ${isSplittingScript ? 'fa-spinner fa-spin' : 'fa-layer-group'}`}></i>
-                    <span>{isSplittingScript ? 'Building Scenes...' : 'Split Script & Match Animations'}</span>
+                    <span>{isSplittingScript ? 'Building Scenes...' : `Split & Scale to ${targetMinutes}m`}</span>
                   </button>
                 </div>
 
@@ -1466,11 +1827,30 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
 
                 <textarea
                   value={rawScript}
-                  onChange={e => setRawScript(e.target.value)}
+                  onChange={e => {
+                    setRawScript(e.target.value);
+                    setHasUnsyncedScriptEdit(true);
+                  }}
                   rows={6}
                   placeholder="Paste your children's lesson script here (one line per scene) or use AI Write Script above..."
                   className={`w-full px-3 py-2.5 rounded-xl border text-xs leading-relaxed ${inputSurface}`}
                 />
+
+                {hasUnsyncedScriptEdit && rawScript.trim() && (
+                  <div className="p-2.5 rounded-2xl border-2 border-amber-400/50 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-amber-300">
+                      Script edited — sync scenes &amp; 3D objects so the stage matches your new script.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleSplitScript(targetMinutes)}
+                      disabled={isSplittingScript}
+                      className="min-h-[34px] px-3 py-1 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black cursor-pointer shrink-0"
+                    >
+                      {isSplittingScript ? 'Syncing...' : `Sync Scenes to Script (${targetMinutes}m)`}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Pre-Build Phonics & Accuracy Checker */}
@@ -1517,261 +1897,312 @@ export const TeacherNgoziVideoLab: React.FC<TeacherNgoziVideoLabProps> = ({
             </div>
           )}
 
-          {/* TAB 2: PER-LINE SCENES, 3D MOTION PRESETS & VOICE CLIPS */}
+          {/* TAB 2: PER-LINE SCENES (GROUPED BY SECTION), 3D MOTION PRESETS & VOICE CLIPS */}
           {activeLineSection === 'scenes' && (
-            <div className="space-y-3 xl:max-h-[720px] xl:overflow-y-auto xl:pr-1">
+            <div className="space-y-3 xl:max-h-[760px] xl:overflow-y-auto xl:pr-1">
               {lines.map((line, idx) => {
                 const seg = timeline.segments[idx];
                 const isThisSynthesizing = synthesizingLineId === line.id;
                 const uploadInputId = `ngozi_upload_audio_${line.id}`;
+                const inferredSec = inferSectionForLine(line.type, idx, lines.length);
+                const secNumber = line.sectionNumber || inferredSec.sectionNumber;
+                const secTitle = (line.sectionTitle || '').trim() || inferredSec.sectionTitle;
+                const prevLine = idx > 0 ? lines[idx - 1] : null;
+                const prevSecNum = prevLine
+                  ? prevLine.sectionNumber || inferSectionForLine(prevLine.type, idx - 1, lines.length).sectionNumber
+                  : null;
+                const isNewSection = prevSecNum !== secNumber;
+
                 return (
-                  <div key={line.id} className={`p-3.5 sm:p-4 rounded-3xl space-y-3 ${cardSurface}`}>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
-                        <span className="px-2.5 py-0.5 rounded-lg bg-teal-600 text-white font-black">
-                          Scene {idx + 1}
+                  <React.Fragment key={line.id}>
+                    {isNewSection && (
+                      <div className="flex items-center gap-2 pt-1">
+                        <span className="px-3 py-1 rounded-xl bg-teal-600/20 border border-teal-500/40 text-teal-400 text-[11px] font-black">
+                          Section {secNumber}: {secTitle}
                         </span>
-                        <select
-                          value={line.type}
-                          onChange={e => updateLine(line.id, { type: e.target.value as NgoziLineType })}
-                          className={`min-h-[34px] px-2 py-1 rounded-lg border text-xs font-bold ${inputSurface}`}
-                        >
-                          <option value="intro">Intro (Brand + Photo)</option>
-                          <option value="letter_sound">Letter / Concept Hero</option>
-                          <option value="word_blend">Word / Prop Highlight</option>
-                          <option value="question">Question (+3s Pause)</option>
-                          <option value="practice">Practice / Celebration</option>
-                          <option value="outro">Outro (Brand + Tagline)</option>
-                        </select>
-                        <span className={line.realDurationSec ? 'text-emerald-400' : 'text-amber-400'}>
-                          {line.realDurationSec
-                            ? `${line.realDurationSec.toFixed(2)}s measured`
-                            : 'Pending real TTS'}
-                        </span>
-                        {seg && line.pauseAfterSec > 0 && (
-                          <span className="text-sky-400">+{line.pauseAfterSec}s silent pause</span>
-                        )}
+                        <div className="flex-1 h-px bg-teal-500/20" />
                       </div>
-
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleGenerateLineVoice(line)}
-                          disabled={isThisSynthesizing}
-                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black cursor-pointer"
-                        >
-                          {isThisSynthesizing ? 'Generating...' : line.audioBase64 ? 'Regenerate' : 'Generate Voice'}
-                        </button>
-                        {line.audioBase64 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const buf = lineAudioBuffersRef.current.get(line.id);
-                              if (!buf) return;
-                              const ctx = ngoziAudioEngine.getLiveContext();
-                              const src = ctx.createBufferSource();
-                              src.buffer = buf;
-                              src.connect(ctx.destination);
-                              src.start();
+                    )}
+                    <div className={`p-3.5 sm:p-4 rounded-3xl space-y-3 ${cardSurface}`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+                          <span className="px-2.5 py-0.5 rounded-lg bg-teal-600 text-white font-black">
+                            Scene {idx + 1}
+                          </span>
+                          <select
+                            aria-label="Teaching Section"
+                            value={secNumber}
+                            onChange={e => {
+                              const nextNum = Number(e.target.value);
+                              const matchedSec = NGOZI_DEFAULT_SECTIONS.find(s => s.sectionNumber === nextNum);
+                              updateLine(line.id, {
+                                sectionNumber: nextNum,
+                                sectionTitle: matchedSec?.sectionTitle || secTitle
+                              });
                             }}
-                            className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-teal-600 text-white text-xs font-bold cursor-pointer"
+                            className={`min-h-[34px] px-2 py-1 rounded-lg border text-xs font-bold ${inputSurface}`}
                           >
-                            Play Clip
-                          </button>
-                        )}
-                        <input
-                          id={uploadInputId}
-                          type="file"
-                          accept="audio/*"
-                          onChange={e => {
-                            const f = e.target.files?.[0];
-                            if (f) handleUploadLineAudio(line.id, f);
-                            e.target.value = '';
-                          }}
-                          className="hidden"
-                        />
-                        <label
-                          htmlFor={uploadInputId}
-                          className={`min-h-[36px] px-2.5 py-1.5 rounded-xl border text-xs font-bold cursor-pointer flex items-center ${
-                            isLight ? 'border-slate-300 text-slate-700' : 'border-white/15 text-slate-300'
-                          }`}
-                        >
-                          Upload
-                        </label>
-                        {lines.length > 1 && (
+                            {NGOZI_DEFAULT_SECTIONS.map(s => (
+                              <option key={s.sectionNumber} value={s.sectionNumber}>
+                                Sec {s.sectionNumber}: {s.sectionTitle}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            value={line.type}
+                            onChange={e => updateLine(line.id, { type: e.target.value as NgoziLineType })}
+                            className={`min-h-[34px] px-2 py-1 rounded-lg border text-xs font-bold ${inputSurface}`}
+                          >
+                            <option value="intro">Intro (Brand + Photo)</option>
+                            <option value="letter_sound">Letter / Concept Hero</option>
+                            <option value="word_blend">Word / Prop Highlight</option>
+                            <option value="question">Question (+3s Pause)</option>
+                            <option value="practice">Practice / Celebration</option>
+                            <option value="outro">Outro (Brand + Tagline)</option>
+                          </select>
+                          <span className={line.realDurationSec ? 'text-emerald-400' : 'text-amber-400'}>
+                            {line.realDurationSec
+                              ? `${line.realDurationSec.toFixed(2)}s measured`
+                              : 'Pending real TTS'}
+                          </span>
+                          {seg && line.pauseAfterSec > 0 && (
+                            <span className="text-sky-400">+{line.pauseAfterSec}s silent pause</span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => removeSceneLine(line.id)}
-                            title="Delete Scene"
-                            className="min-h-[36px] px-2.5 py-1.5 rounded-xl text-rose-400 hover:bg-rose-500/10 text-xs cursor-pointer"
+                            onClick={() => handleGenerateLineVoice(line)}
+                            disabled={isThisSynthesizing}
+                            className="min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black cursor-pointer"
                           >
-                            <i className="fa-solid fa-trash"></i>
+                            {isThisSynthesizing ? 'Generating...' : line.audioBase64 ? 'Regenerate' : 'Generate Voice'}
                           </button>
-                        )}
+                          {line.audioBase64 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const buf = lineAudioBuffersRef.current.get(line.id);
+                                if (!buf) return;
+                                const ctx = ngoziAudioEngine.getLiveContext();
+                                const src = ctx.createBufferSource();
+                                src.buffer = buf;
+                                src.connect(ctx.destination);
+                                src.start();
+                              }}
+                              className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-teal-600 text-white text-xs font-bold cursor-pointer"
+                            >
+                              Play Clip
+                            </button>
+                          )}
+                          <input
+                            id={uploadInputId}
+                            type="file"
+                            accept="audio/*"
+                            onChange={e => {
+                              const f = e.target.files?.[0];
+                              if (f) handleUploadLineAudio(line.id, f);
+                              e.target.value = '';
+                            }}
+                            className="hidden"
+                          />
+                          <label
+                            htmlFor={uploadInputId}
+                            className={`min-h-[36px] px-2.5 py-1.5 rounded-xl border text-xs font-bold cursor-pointer flex items-center ${
+                              isLight ? 'border-slate-300 text-slate-700' : 'border-white/15 text-slate-300'
+                            }`}
+                          >
+                            Upload
+                          </label>
+                          {lines.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => removeSceneLine(line.id)}
+                              title="Delete Scene"
+                              className="min-h-[36px] px-2.5 py-1.5 rounded-xl text-rose-400 hover:bg-rose-500/10 text-xs cursor-pointer"
+                            >
+                              <i className="fa-solid fa-trash"></i>
+                            </button>
+                          )}
+                        </div>
                       </div>
+
+                      {/* Narration Subtitles & Phonics TTS Pronunciation Override */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-400 mb-1">
+                            On-Screen Subtitles
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={line.narrationText}
+                            onChange={e => updateLine(line.id, { narrationText: e.target.value })}
+                            className={`w-full px-2.5 py-1.5 rounded-xl border text-xs ${inputSurface}`}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-400 mb-1">
+                            TTS Pure Sound Spelling / Pronunciation Hint
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={line.ttsInputText}
+                            onChange={e => updateLine(line.id, { ttsInputText: e.target.value })}
+                            placeholder="Adjust spelling if TTS mispronounces pure sound (e.g. hhh instead of huh)"
+                            className={`w-full px-2.5 py-1.5 rounded-xl border text-xs ${
+                              isLight ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-950 border-white/15 text-amber-200'
+                            }`}
+                          />
+                        </div>
+                      </div>
+
+                      {/* 3D Animation Controls + Visual Props + Phonics/Badge */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">3D Motion Animation</label>
+                          <select
+                            value={line.motionPreset || '3d_flip_pop'}
+                            onChange={e => updateLine(line.id, { motionPreset: e.target.value as NgoziMotionPreset })}
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
+                          >
+                            {NGOZI_MOTION_PRESETS.map(mp => (
+                              <option key={mp.id} value={mp.id}>
+                                {mp.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">3D Visual Prop</label>
+                          <input
+                            type="text"
+                            value={line.visualProp || ''}
+                            onChange={e => updateLine(line.id, { visualProp: e.target.value.toLowerCase() })}
+                            placeholder="car, ship, train, 3 apple"
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Section Title</label>
+                          <input
+                            type="text"
+                            maxLength={44}
+                            value={secTitle}
+                            onChange={e => updateLine(line.id, { sectionTitle: e.target.value })}
+                            placeholder="e.g. Core Concept"
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Camera Move</label>
+                          <select
+                            value={line.cameraMove}
+                            onChange={e => updateLine(line.id, { cameraMove: e.target.value as NgoziCameraMove })}
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs ${inputSurface}`}
+                          >
+                            <option value="zoom-in">Zoom In</option>
+                            <option value="bounce">Bounce</option>
+                            <option value="pan-right">Pan Right</option>
+                            <option value="pan-left">Pan Left</option>
+                            <option value="steady">Steady</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Badge</label>
+                          <input
+                            type="text"
+                            maxLength={12}
+                            value={line.displayBadge || ''}
+                            onChange={e => updateLine(line.id, { displayBadge: e.target.value })}
+                            placeholder="3 / CAR"
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Letter</label>
+                          <input
+                            type="text"
+                            maxLength={2}
+                            value={line.targetLetter || ''}
+                            onChange={e => updateLine(line.id, { targetLetter: e.target.value.toUpperCase() })}
+                            placeholder="H"
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Sound (/h/)</label>
+                          <input
+                            type="text"
+                            value={line.phonicsSound || ''}
+                            onChange={e => updateLine(line.id, { phonicsSound: e.target.value })}
+                            placeholder="/h/"
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Example Word</label>
+                          <input
+                            type="text"
+                            value={line.exampleWord || ''}
+                            onChange={e => updateLine(line.id, { exampleWord: e.target.value })}
+                            placeholder="Car"
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">SFX</label>
+                          <select
+                            value={line.sfx}
+                            onChange={e => updateLine(line.id, { sfx: e.target.value as NgoziSfxType })}
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs ${inputSurface}`}
+                          >
+                            <option value="none">None</option>
+                            <option value="pop">Pop</option>
+                            <option value="sparkle">Sparkle</option>
+                            <option value="whoosh">Whoosh</option>
+                            <option value="ding">Ding</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Pause (s)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={10}
+                            step={0.5}
+                            value={line.pauseAfterSec}
+                            onChange={e => updateLine(line.id, { pauseAfterSec: Number(e.target.value) })}
+                            className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
+                          />
+                        </div>
+                      </div>
+
+                      {line.type === 'question' && (
+                        <div>
+                          <label className="block text-[10px] font-bold text-slate-400 mb-0.5">
+                            Reveal Banner After 3s Silent Answer Pause (plays Ding!)
+                          </label>
+                          <input
+                            type="text"
+                            value={line.revealTextAfterPause || ''}
+                            onChange={e => updateLine(line.id, { revealTextAfterPause: e.target.value })}
+                            placeholder="/h/ for Hat! Great job!"
+                            className={`min-h-[36px] w-full px-2.5 py-1 rounded-xl border text-xs ${inputSurface}`}
+                          />
+                        </div>
+                      )}
+
+                      {line.ttsError && !line.ttsError.trim().startsWith('{') && (
+                        <p className="text-xs text-amber-400 font-semibold">
+                          {line.ttsError.length > 160 ? `${line.ttsError.slice(0, 157)}...` : line.ttsError}
+                        </p>
+                      )}
                     </div>
-
-                    {/* Narration Subtitles & Phonics TTS Pronunciation Override */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block text-[11px] font-bold text-slate-400 mb-1">
-                          On-Screen Subtitles
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={line.narrationText}
-                          onChange={e => updateLine(line.id, { narrationText: e.target.value })}
-                          className={`w-full px-2.5 py-1.5 rounded-xl border text-xs ${inputSurface}`}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] font-bold text-slate-400 mb-1">
-                          TTS Pure Sound Spelling / Pronunciation Hint
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={line.ttsInputText}
-                          onChange={e => updateLine(line.id, { ttsInputText: e.target.value })}
-                          placeholder="Adjust spelling if TTS mispronounces pure sound (e.g. hhh instead of huh)"
-                          className={`w-full px-2.5 py-1.5 rounded-xl border text-xs ${
-                            isLight ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-950 border-white/15 text-amber-200'
-                          }`}
-                        />
-                      </div>
-                    </div>
-
-                    {/* 3D Animation Controls + Visual Props + Phonics/Badge */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">3D Motion Animation</label>
-                        <select
-                          value={line.motionPreset || '3d_flip_pop'}
-                          onChange={e => updateLine(line.id, { motionPreset: e.target.value as NgoziMotionPreset })}
-                          className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
-                        >
-                          {NGOZI_MOTION_PRESETS.map(mp => (
-                            <option key={mp.id} value={mp.id}>
-                              {mp.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">3D Visual Prop</label>
-                        <input
-                          type="text"
-                          value={line.visualProp || ''}
-                          onChange={e => updateLine(line.id, { visualProp: e.target.value.toLowerCase() })}
-                          placeholder="hat, rocket, 3, lion"
-                          className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">3D Badge (Number/Word)</label>
-                        <input
-                          type="text"
-                          maxLength={12}
-                          value={line.displayBadge || ''}
-                          onChange={e => updateLine(line.id, { displayBadge: e.target.value })}
-                          placeholder="e.g. 3 or MARS"
-                          className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Camera Move</label>
-                        <select
-                          value={line.cameraMove}
-                          onChange={e => updateLine(line.id, { cameraMove: e.target.value as NgoziCameraMove })}
-                          className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs ${inputSurface}`}
-                        >
-                          <option value="zoom-in">Zoom In</option>
-                          <option value="bounce">Bounce</option>
-                          <option value="pan-right">Pan Right</option>
-                          <option value="pan-left">Pan Left</option>
-                          <option value="steady">Steady</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Letter</label>
-                        <input
-                          type="text"
-                          maxLength={2}
-                          value={line.targetLetter || ''}
-                          onChange={e => updateLine(line.id, { targetLetter: e.target.value.toUpperCase() })}
-                          placeholder="H"
-                          className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Sound (/h/)</label>
-                        <input
-                          type="text"
-                          value={line.phonicsSound || ''}
-                          onChange={e => updateLine(line.id, { phonicsSound: e.target.value })}
-                          placeholder="/h/"
-                          className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Example Word</label>
-                        <input
-                          type="text"
-                          value={line.exampleWord || ''}
-                          onChange={e => updateLine(line.id, { exampleWord: e.target.value })}
-                          placeholder="Hat"
-                          className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">SFX</label>
-                        <select
-                          value={line.sfx}
-                          onChange={e => updateLine(line.id, { sfx: e.target.value as NgoziSfxType })}
-                          className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs ${inputSurface}`}
-                        >
-                          <option value="none">None</option>
-                          <option value="pop">Pop</option>
-                          <option value="sparkle">Sparkle</option>
-                          <option value="whoosh">Whoosh</option>
-                          <option value="ding">Ding</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">Pause (s)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={10}
-                          step={0.5}
-                          value={line.pauseAfterSec}
-                          onChange={e => updateLine(line.id, { pauseAfterSec: Number(e.target.value) })}
-                          className={`min-h-[36px] w-full px-2 py-1 rounded-xl border text-xs font-bold ${inputSurface}`}
-                        />
-                      </div>
-                    </div>
-
-                    {line.type === 'question' && (
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-0.5">
-                          Reveal Banner After 3s Silent Answer Pause (plays Ding!)
-                        </label>
-                        <input
-                          type="text"
-                          value={line.revealTextAfterPause || ''}
-                          onChange={e => updateLine(line.id, { revealTextAfterPause: e.target.value })}
-                          placeholder="/h/ for Hat! Great job!"
-                          className={`min-h-[36px] w-full px-2.5 py-1 rounded-xl border text-xs ${inputSurface}`}
-                        />
-                      </div>
-                    )}
-
-                    {line.ttsError && (
-                      <p className="text-xs text-rose-400 font-semibold">{line.ttsError}</p>
-                    )}
-                  </div>
+                  </React.Fragment>
                 );
               })}
 

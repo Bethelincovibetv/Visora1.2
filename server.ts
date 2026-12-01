@@ -679,19 +679,16 @@ Return JSON in this EXACT schema:
       let rawBase64 = '';
       let pcmByteLength = 0;
       let ttsErrorDetail = !effectiveKey ? 'GEMINI_API_KEY is not configured on the server.' : '';
+      let ttsErrorCode: 'QUOTA_EXCEEDED' | 'KEY_ERROR' | 'UNAVAILABLE' | '' = !effectiveKey ? 'KEY_ERROR' : '';
 
       if (effectiveKey) {
-        const aiDefault = new GoogleGenAI({
-          apiKey: effectiveKey,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-        });
         const aiBeta = new GoogleGenAI({
           apiKey: effectiveKey,
           apiVersion: 'v1beta',
           httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
         });
 
-        const ttsConfig = {
+        const voiceSpeechConfig = {
           responseModalities: [Modality.AUDIO],
           speechConfig: {
             voiceConfig: {
@@ -702,37 +699,27 @@ Return JSON in this EXACT schema:
           }
         };
 
-        const modelAttempts: Array<{ client: GoogleGenAI; model: string; parts: any[] }> = [];
-        if (typeof speechStyle === 'string' && speechStyle.trim()) {
-          modelAttempts.push({
-            client: aiDefault,
-            model: 'gemini-3.8-flash-lite-tts',
-            parts: [{ text: String(text), speechMetadata: { style: speechStyle.trim() } }]
-          });
-        }
-        modelAttempts.push({
-          client: aiDefault,
-          model: 'gemini-3.8-flash-lite-tts',
-          parts: [{ text: String(text) }]
-        });
-        modelAttempts.push({
-          client: aiBeta,
-          model: 'gemini-3.8-flash-lite-tts',
-          parts: [{ text: String(text) }]
-        });
-        modelAttempts.push({
-          client: aiDefault,
-          model: 'gemini-3.8-flash-tts',
-          parts: [{ text: String(text) }]
-        });
+        const basicAudioConfig = {
+          responseModalities: [Modality.AUDIO]
+        };
 
-        const errors: string[] = [];
+        const cleanSpokenText = String(text).trim();
+        const modelAttempts: Array<{ model: string; config: any }> = [
+          { model: 'gemini-3.8-flash-lite-tts', config: voiceSpeechConfig },
+          { model: 'gemini-3.8-flash-tts', config: voiceSpeechConfig },
+          { model: 'gemini-3.8-flash-lite-tts', config: basicAudioConfig }
+        ];
+
+        let sawQuota = false;
+        let sawKeyIssue = false;
+        let lastCleanErr = '';
+
         for (const attempt of modelAttempts) {
           try {
-            const speechRes = await attempt.client.models.generateContent({
+            const speechRes = await aiBeta.models.generateContent({
               model: attempt.model,
-              contents: [{ role: 'user', parts: attempt.parts }],
-              config: ttsConfig
+              contents: [{ role: 'user', parts: [{ text: cleanSpokenText }] }],
+              config: attempt.config
             });
 
             const inlineData = speechRes.candidates?.[0]?.content?.parts?.[0]?.inlineData;
@@ -748,16 +735,41 @@ Return JSON in this EXACT schema:
                 audioBuffer = pcmToWavBuffer(rawBase64, 24000, 1);
               }
               ttsErrorDetail = '';
+              ttsErrorCode = '';
               break;
             }
           } catch (genaiErr: any) {
             const msg = String(genaiErr?.message || genaiErr || 'Gemini TTS error');
-            errors.push(`${attempt.model}: ${msg}`);
+            if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || /quota/i.test(msg)) {
+              sawQuota = true;
+              break; // Don't spam additional quota requests once daily/minute quota is exhausted
+            }
+            if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+              sawKeyIssue = true;
+              lastCleanErr = 'Gemini API key permission error or invalid key. Check Settings > Secrets.';
+              break;
+            }
+            // If speechConfig caused an INVALID_ARGUMENT on a specific proxy/model, loop continues to basicAudioConfig cleanly
+            if (msg.includes('INVALID_ARGUMENT') && msg.includes('speechConfig')) {
+              continue;
+            }
+            lastCleanErr = `${attempt.model} unavailable right now.`;
           }
         }
-        if (!audioBuffer && errors.length > 0) {
-          ttsErrorDetail = errors.join(' | ');
-          console.warn('[Google AI Voice synthesis notice]:', ttsErrorDetail);
+
+        if (!audioBuffer) {
+          if (sawQuota) {
+            ttsErrorCode = 'QUOTA_EXCEEDED';
+            ttsErrorDetail =
+              'Gemini TTS quota reached (429). Use Browser Voice Preview or upload WAV/MP3 audio clips per scene.';
+          } else if (sawKeyIssue) {
+            ttsErrorCode = 'KEY_ERROR';
+            ttsErrorDetail = lastCleanErr;
+          } else {
+            ttsErrorCode = 'UNAVAILABLE';
+            ttsErrorDetail = lastCleanErr || 'Gemini TTS did not return audio data.';
+          }
+          console.warn('[Google AI Voice synthesis notice]:', ttsErrorCode, ttsErrorDetail);
         }
       }
 
@@ -792,7 +804,7 @@ Return JSON in this EXACT schema:
         });
       }
 
-      // If direct generation had transient issue, return structured ready format with honest tts_error detail
+      // If quota or transient issue occurred, return clean structured fallback without raw JSON dumps
       return res.json({
         ok: true,
         provider: 'google.gemini',
@@ -802,7 +814,8 @@ Return JSON in this EXACT schema:
         estimated_duration_seconds: estimatedDurationSec,
         audio_format: 'browser-speech',
         status: 'ready',
-        tts_error: ttsErrorDetail || 'Gemini TTS returned no inline audio data.',
+        tts_error_code: ttsErrorCode || 'UNAVAILABLE',
+        tts_error: ttsErrorDetail || 'Gemini TTS unavailable; use Browser Voice Preview or upload WAV/MP3 clips.',
         message: `Google AI Voice (${googleVoiceName}) prepared for playback`,
         audio_stream_url: ''
       });

@@ -4,7 +4,10 @@ import {
   NGOZI_TEACHER_VOICES,
   NgoziAnimationTheme,
   NgoziLessonLine,
+  NgoziTargetMinutes,
+  computeRealTimeline,
   generateLessonScriptWithGemini,
+  parseTargetMinutesFromText,
   splitScriptWithGemini,
   synthesizeNgoziLineVoice,
   validateLessonAccuracy
@@ -108,6 +111,7 @@ export interface VixoraAppContext {
     title: string;
     rawScript?: string;
     animationTheme?: NgoziAnimationTheme;
+    targetMinutes?: NgoziTargetMinutes;
     lines: NgoziLessonLine[];
     voiceName?: string;
     createdAt: string;
@@ -1734,11 +1738,15 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
       properties: {
         topicOrScript: {
           type: Type.STRING,
-          description: 'Full lesson script OR just a short topic (e.g. "Counting 1 to 5", "Planets in space", "Letter H and /h/", or "Surprise kids lesson"). If no script is supplied, AI writes the full script and chooses topic animations.'
+          description: 'Full lesson script OR just a short topic (e.g. "2 minute lesson on cars, ships, and trains", "Counting 1 to 5", "Planets in space", or "Surprise kids lesson"). If no script is supplied, AI writes the full structured multi-section script and chooses topic animations.'
         },
         title: {
           type: Type.STRING,
-          description: 'Short lesson title e.g. "Letter H Phonics Adventure".'
+          description: 'Short lesson title e.g. "Vehicles Adventure with Teacher Ngozi".'
+        },
+        targetMinutes: {
+          type: Type.NUMBER,
+          description: 'Target total lesson runtime in minutes: 1 (60s), 2 (120s), or 3 (180s). Defaults to 1 or inferred from prompt.'
         },
         voiceName: {
           type: Type.STRING,
@@ -1753,6 +1761,10 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
     },
     execute: async (args, ctx) => {
       const rawInput = String(args.topicOrScript || '').trim();
+      const rawMins = Number(args.targetMinutes);
+      const targetMinutes: NgoziTargetMinutes =
+        rawMins === 3 ? 3 : rawMins === 2 ? 2 : rawMins === 1 ? 1 : parseTargetMinutesFromText(rawInput);
+
       const voiceName = String(args.voiceName || 'Kore').trim() || 'Kore';
       const voicePreset =
         NGOZI_TEACHER_VOICES.find(v => v.voiceName.toLowerCase() === voiceName.toLowerCase()) ||
@@ -1766,14 +1778,14 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
       let lines: NgoziLessonLine[];
 
       if (!isFullScript) {
-        const generated = await generateLessonScriptWithGemini(rawInput || title);
+        const generated = await generateLessonScriptWithGemini(rawInput || title, targetMinutes);
         title = title || generated.title;
         finalScript = generated.rawScript;
         animationTheme = generated.animationTheme;
         lines = generated.lines;
       } else {
         title = title || rawInput.split('\n')[0].slice(0, 60) || "Teacher Ngozi's Lesson";
-        lines = await splitScriptWithGemini(rawInput, title);
+        lines = await splitScriptWithGemini(rawInput, title, targetMinutes);
         animationTheme = lines[0]?.animationTheme;
       }
 
@@ -1798,23 +1810,28 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
               audioBase64: res.audioBase64,
               audioMimeType: 'audio/wav',
               audioSource: 'gemini-tts',
-              ttsVoiceUsed: res.voiceUsed
+              ttsVoiceUsed: res.voiceUsed,
+              ttsError: undefined
             };
             voicedCount += 1;
           } else {
-            const errText = (res as { ok: false; error: string }).error;
-            lines[i] = { ...lines[i], ttsError: errText };
-            ttsFailureMsg = errText;
+            const failRes = res as { ok: false; error: string; errorCode?: 'quota' | 'config' | 'network' };
+            if (failRes.errorCode !== 'quota') {
+              lines[i] = { ...lines[i], ttsError: failRes.error };
+            }
+            ttsFailureMsg = failRes.error;
             break;
           }
         }
       }
 
       const issues = validateLessonAccuracy(lines, false);
+      const computed = computeRealTimeline(lines);
       const lessonPayload = {
         title,
         rawScript: finalScript,
         animationTheme,
+        targetMinutes,
         lines,
         voiceName,
         createdAt: new Date().toISOString()
@@ -1828,8 +1845,8 @@ export const VIXORA_AGENT_TOOLS: VixoraToolDefinition[] = [
 
       const verifiedSummary =
         voicedCount === lines.length
-          ? `Verified: Built ${lines.length} 3D animated scenes (${animationTheme || 'phonics_classroom'}), measured real Gemini TTS WAV durations for all ${voicedCount}/${lines.length} lines (${lines.reduce((acc, l) => acc + (l.realDurationSec || 0) + (l.pauseAfterSec || 0), 0).toFixed(2)}s timeline), and opened Teacher Ngozi Video Lab ready for final canvas render & verification.`
-          : `Built ${lines.length} 3D animated scenes (${animationTheme || 'phonics_classroom'}) and opened Teacher Ngozi Video Lab. Voiced ${voicedCount}/${lines.length} clips (${ttsFailureMsg || 'Gemini TTS unavailable — generate or upload audio clips in Teacher Ngozi Video Lab before rendering'}).`;
+          ? `Verified: Built ${lines.length} multi-section 3D animated scenes (${animationTheme || 'phonics_classroom'}, target ${targetMinutes}m), measured real Gemini TTS WAV durations for all ${voicedCount}/${lines.length} lines (${computed.totalDurationSec.toFixed(2)}s timeline), and opened Teacher Ngozi Video Lab ready for final canvas render & verification.`
+          : `Built ${lines.length} multi-section 3D animated scenes (${animationTheme || 'phonics_classroom'}, target ${targetMinutes}m · ${computed.totalDurationSec.toFixed(1)}s est. runtime) and opened Teacher Ngozi Video Lab. Voiced ${voicedCount}/${lines.length} clips (${ttsFailureMsg || 'Gemini TTS unavailable — generate or upload audio clips in Teacher Ngozi Video Lab before rendering'}).`;
 
       return {
         success: true,
