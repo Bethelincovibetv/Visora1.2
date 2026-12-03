@@ -13,6 +13,7 @@ export interface VixoraNavbarProps {
 
 export const MAIN_NAV_ITEMS = [
   { path: '/studio', label: 'Studio', icon: 'fa-microphone-lines', badge: 'Live AI', color: 'from-amber-500 to-orange-500' },
+  { path: '/goodgift-agency', label: 'Goodgift Digital', icon: 'fa-bullhorn', badge: 'Agency Hub', color: 'from-orange-500 to-amber-600' },
   { path: '/ngozi-lab', label: 'Teacher Ngozi Lab', icon: 'fa-chalkboard-user', badge: 'Phonics Lab', color: 'from-amber-500 to-teal-500' },
   { path: '/chat', label: 'AI Chat', icon: 'fa-comments', badge: 'Agent Studio', color: 'from-orange-500 to-amber-500' },
   { path: '/mini-apps', label: 'Mini Apps', icon: 'fa-cubes', badge: 'In-App', color: 'from-violet-500 to-indigo-600' },

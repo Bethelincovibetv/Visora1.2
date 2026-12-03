@@ -18,6 +18,7 @@ import { AiDirectorConsole } from './components/AiDirectorConsole';
 import { FlyerToVideoStudio } from './components/FlyerToVideoStudio';
 import { MiniAppsStudio } from './components/MiniAppsStudio';
 import { TeacherNgoziVideoLab } from './components/TeacherNgoziVideoLab';
+import { GoodgiftAgencyHub } from './components/GoodgiftAgencyHub';
 import { 
   DirectorPlan, 
   DirectorStyle,
@@ -300,7 +301,7 @@ const App: React.FC = () => {
   const [user, setUser] = useState<(UserProfile & { apiKey?: string }) | null>(null);
   const [loading, setLoading] = useState(true);
   const [appError, setAppError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'studio' | 'autopilot' | 'voiceover' | 'scripts' | 'profile' | 'more' | 'videos' | 'contact' | 'tools' | 'chat' | 'developer' | 'bgmusic' | 'flyer-ad' | 'mini-apps' | 'ngozi-lab'>('studio');
+  const [activeTab, setActiveTab] = useState<'studio' | 'autopilot' | 'voiceover' | 'scripts' | 'profile' | 'more' | 'videos' | 'contact' | 'tools' | 'chat' | 'developer' | 'bgmusic' | 'flyer-ad' | 'mini-apps' | 'ngozi-lab' | 'goodgift-agency'>('studio');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const [showAccessibilityModal, setShowAccessibilityModal] = useState(false);
@@ -411,6 +412,8 @@ const App: React.FC = () => {
       setActiveTab('chat');
     } else if (rawPath === '/mini-apps' || rawPath === '/miniapp' || rawPath === '/apps') {
       setActiveTab('mini-apps');
+    } else if (rawPath === '/goodgift-agency' || rawPath === '/goodgift' || rawPath === '/agency') {
+      setActiveTab('goodgift-agency');
     } else if (rawPath === '/ngozi-lab' || rawPath === '/teacher-ngozi-lab' || rawPath === '/ngozi') {
       setActiveTab('ngozi-lab');
     } else if (rawPath === '/flyer-ad' || rawPath === '/flyer' || rawPath === '/ad-studio') {
@@ -5376,6 +5379,13 @@ Structure: Full Masterclass / In-depth Documentary Script.
               onOpenChatBuilder={() => handleSelectTab('chat')}
               themeMode={themeMode}
             />
+          </div>
+        )}
+
+        {/* GOODGIFT DIGITAL AGENCY HUB WORKSPACE */}
+        {activeTab === 'goodgift-agency' && (
+          <div className="animate-rise w-full pb-6">
+            <GoodgiftAgencyHub themeMode={themeMode} />
           </div>
         )}
 
